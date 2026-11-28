@@ -265,7 +265,7 @@ K=$(st 'S["next"]'); py "add(S, 'x/y#$K', 'Foreign child', ['type:story'])"
 r=$(MOCK_FAIL_EDIT_FOREIGN=1 rc "$GHTRACK" link --parent "$T" "x/y#$K")
 check "link succeeds" '[[ $r == 0 ]]'
 pc "child linked under the task" 'S["issues"]["x/y#'"$K"'"]["parent"] == '"$T"
-check "warns about the milestone" 'grep -qi "milestone" "$tmp/err.txt"'
+check "warns that the milestone was not set" 'grep -q "could not set milestone" "$tmp/err.txt"'
 
 echo "GH-16 changing type replaces the old type label"
 y=$(num story create --title "Actually a bug")
@@ -280,7 +280,7 @@ r=$(rc "$GHTRACK" project archive "$u")
 check "archive of an untracked issue succeeds" '[[ $r == 0 ]]'
 pc "and does not put it on the board" '"https://github.com/o/r/issues/'"$u"'" not in S["items"]'
 r=$(rc "$GHTRACK" project remove "$u")
-check "remove/archive of an untracked issue made no item-add call" '! grep -q "item-add .*--url https://github.com/o/r/issues/$u\$" "$MOCK_LOG"'
+check "remove/archive of an untracked issue made no item-add call" '! grep -Eq "item-add .*--url https://github.com/o/r/issues/$u( |\$)" "$MOCK_LOG"'
 "$GHTRACK" project archive "$y" >/dev/null 2>&1
 pc "archive of a tracked issue still works" 'S["items"]["https://github.com/o/r/issues/'"$y"'"].get("archived") is True'
 
