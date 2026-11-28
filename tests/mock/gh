@@ -181,6 +181,7 @@ def main():
         pr["state"] = "MERGED"
         for c in pr["closes"]: S["issues"][str(c)]["state"] = "CLOSED"
         save(); return
+    if a[:2] == ["pr", "ready"]: S["prs"][a[2]]["draft"] = False; save(); return
     if a[:2] == ["pr", "close"]: S["prs"][a[2]]["state"] = "CLOSED"; save(); return
     if a[:2] == ["pr", "reopen"]: S["prs"][a[2]]["state"] = "OPEN"; save(); return
     if a[:2] == ["pr", "edit"]:
@@ -210,6 +211,7 @@ def main():
     if a[:2] == ["project", "item-edit"]:
         item = opt("--id"); kind, num = item[5], item[6:]
         url = (iurl if kind == "i" else purl)(num)
+        if os.environ.get("MOCK_FAIL_FIELD") == opt("--field-id"): print("gh: HTTP 502", file=sys.stderr); sys.exit(1)
         val = opt("--single-select-option-id") or opt("--text") or opt("--number") or opt("--date")
         S["items"][url][opt("--field-id")] = val; save(); return
     if a[0] == "api":
@@ -229,6 +231,7 @@ def main():
         if path == "graphql":
             q = fs["query"]
             if "pullRequest(number" in q:
+                if os.environ.get("MOCK_FAIL_PR_GRAPHQL"): print("gh: HTTP 502", file=sys.stderr); sys.exit(1)
                 p = S["prs"][fs["n"]]
                 emit({"data": {"repository": {"pullRequest": {"number": p["number"], "title": p["title"], "state": p["state"], "url": purl(p["number"]),
                       "isDraft": p["draft"], "milestone": {"title": p["milestone"]} if p["milestone"] else None,
@@ -276,6 +279,7 @@ def main():
                                            "description": fs.get("description"), "open_issues": 0, "closed_issues": 0,
                                            "html_url": f"https://github.com/{REPO}/milestone/{n}"}
                 save(); emit(S["milestones"][str(n)]); return
+            if os.environ.get("MOCK_FAIL_MILESTONE_LIST"): print("gh: HTTP 502", file=sys.stderr); sys.exit(1)
             emit(list(S["milestones"].values())); return
         m = re.match(r"repos/([^/]+/[^/]+)/milestones/(\d+)$", path)
         if m:

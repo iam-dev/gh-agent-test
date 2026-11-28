@@ -253,6 +253,26 @@ py "S['issues']['x/y#$L']['milestone']=None"
 r=$(MOCK_FAIL_EDIT_FOREIGN=1 GHTRACK_QUIET=0 rc "$GHTRACK" sync)
 check "sync reports a failed item and exits non-zero" '[[ $r != 0 ]] && grep -q "1 failed" "$tmp/err.txt"'
 
+echo "GH-07 audit: lookups whose failure used to be skipped"
+ca=$(num story create --title "Close me"); pca=$(num pr create --issues "$ca" --head agent/x/ca)
+r=$(MOCK_FAIL_PR_GRAPHQL=1 rc "$GHTRACK" pr close "$pca")
+check "pr close fails when its linked issues can't be read" '[[ $r != 0 ]]'
+pcb=$(num pr create --issues "$ca" --head agent/x/cb)
+r=$(MOCK_FAIL_PR_GRAPHQL=1 rc "$GHTRACK" pr ready "$pcb")
+check "pr ready fails when its linked issues can't be read" '[[ $r != 0 ]]'
+r=$(MOCK_FAIL_GRAPHQL=1 rc "$GHTRACK" issue edit "$ca" --type task)
+check "issue edit --type fails when the current labels can't be read" '[[ $r != 0 ]]'
+pc "and changes no labels" '"type:task" not in S["issues"]["'"$ca"'"]["labels"]'
+cat >plan3.json <<'J'
+{"milestone":{"title":"v0.1"},"tasks":[]}
+J
+posts=$(grep -c "api -X POST repos/o/r/milestones" "$MOCK_LOG" || true)
+r=$(MOCK_FAIL_MILESTONE_LIST=1 rc "$GHTRACK" plan plan3.json)
+check "plan fails when milestones can't be listed" '[[ $r != 0 ]]'
+check "and does not create a duplicate milestone" '[[ $(grep -c "api -X POST repos/o/r/milestones" "$MOCK_LOG" || true) == "$posts" ]]'
+r=$(MOCK_FAIL_FIELD=F_AGENT rc "$GHTRACK" agent start "$ca")
+check "a failed Agent field update is reported, not swallowed" 'grep -q "could not set the Agent field" "$tmp/err.txt"'
+
 echo "GH-11 cross-repo: PR body qualifies a parent in another repo"
 F=$(st 'S["next"]'); py "add(S, 'x/y#$F', 'Foreign task', ['type:task'])"
 Z=$(num story create --title "Story under foreign task")

@@ -61,7 +61,7 @@ If `doctor` reports a missing `project` scope: `gh auth refresh -s project` (or 
 | Repair links | `$GHT sync --dry-run` then `$GHT sync` (reads every issue and open PR; exits non-zero if any item failed) |
 
 Issue refs accept `14`, `#14`, `owner/repo#14` or a full URL.
-Full details per area: [issues](references/issues.md) · [projects](references/projects.md) · [milestones](references/milestones.md) · [pull requests](references/pull-requests.md) · [wiki](references/wiki.md).
+Full details per area: [issues](references/issues.md) · [projects](references/projects.md) · [milestones](references/milestones.md) · [pull requests](references/pull-requests.md) · [wiki](references/wiki.md) · [exit codes and partial failures](references/failures.md).
 
 ## Rules for the agent
 

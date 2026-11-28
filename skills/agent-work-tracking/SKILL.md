@@ -49,6 +49,7 @@ The PR closes the stories, references the parent task, inherits the milestone, l
 - Handing to another agent: `$GHT agent handoff <story> <other-agent> "context"` (moves ownership from whoever holds it now).
 
 **6. Verify** — `$GHT tree <task>` shows stories, milestone, board status and PRs. Run `$GHT sync` if anything looks unlinked.
+If a ghtrack command exits non-zero, read its error and finish the step as described in the github-tracker skill's `references/failures.md` — do not re-run `plan` (it is not yet safe to retry).
 
 ## Hard rules
 - Never push code for work that has no issue; never open a PR without `--issues`.

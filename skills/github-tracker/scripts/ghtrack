@@ -191,8 +191,9 @@ track() {
   have_project || { warn "no project configured — '$url' not added to a board"; return 0; }
   item=$(item_add "$url")
   [[ -n $st ]] && set_status "$item" "$st"
-  if [[ -n $ty ]] && [[ -n $(field_json Type) ]]; then set_field "$item" Type "${ty^}" || true; fi
-  if [[ -n $ag ]] && [[ -n $(field_json Agent) ]]; then set_field "$item" Agent "$ag" || true; fi
+  # Type/Agent are best-effort (a board may not have them), but a failed update is reported, not swallowed.
+  if [[ -n $ty ]] && [[ -n $(field_json Type) ]]; then try set_field "$item" Type "${ty^}"; [[ $TRY_RC == 0 ]] || warn "could not set the Type field to '${ty^}' on $url"; fi
+  if [[ -n $ag ]] && [[ -n $(field_json Agent) ]]; then try set_field "$item" Agent "$ag"; [[ $TRY_RC == 0 ]] || warn "could not set the Agent field to '$ag' on $url"; fi
   echo "$item"
 }
 
@@ -238,7 +239,8 @@ cmd_issue_create() {
   if [[ -z $milestone && -n $parent && $INHERIT_MILESTONE == 1 ]]; then
     milestone=$(issue_graph "$parent" | jq -r '.milestone.title // empty')
     parse_ref "$parent"
-    if [[ -n $milestone && $RR != "$REPO" ]] && ! milestones_json | jq -e --arg t "$milestone" 'select(.title==$t)' >/dev/null; then
+    local have=""; [[ -n $milestone && $RR != "$REPO" ]] && have=$(milestones_json | jq -r --arg t "$milestone" 'select(.title==$t)|.number')
+    if [[ -n $milestone && $RR != "$REPO" && -z $have ]]; then
       warn "parent $parent is in $RR; $REPO has no milestone '$milestone' — not inherited"; milestone=""
     fi
     [[ -n $milestone ]] && log "inheriting milestone '$milestone' from parent $parent"
@@ -271,8 +273,8 @@ cmd_issue_edit() {
     *) die "issue edit: unknown option $1";;
   esac; done
   if [[ -n $type ]]; then  # an issue has exactly one type: drop the old type label(s)
-    local old; for old in $(issue_graph "$ref" | jq -r --arg t "type:$type" '.labels.nodes[].name|select(startswith("type:") and .!=$t)'); do
-      args+=(--remove-label "$old"); done
+    local old olds; olds=$(issue_graph "$ref" | jq -r --arg t "type:$type" '.labels.nodes[].name|select(startswith("type:") and .!=$t)')
+    for old in $olds; do args+=(--remove-label "$old"); done
   fi
   parse_ref "$ref"
   if [[ ${#args[@]} -gt 0 ]]; then gh issue edit "$RN" -R "$RR" "${args[@]}" >/dev/null; fi
@@ -642,8 +644,8 @@ cmd_pr_close() {
   local ref=$1; parse_ref "$ref"; local r=$RR n=$RN
   gh pr close "$n" -R "$r" ${2:+--comment "$2"} >/dev/null
   track "https://github.com/$r/pull/$n" "$ST_DONE" >/dev/null
-  local u; for u in $(pr_graph "$ref" | jq -r '.closingIssuesReferences.nodes[]|select(.state=="OPEN")|.url'); do
-    track "$u" "$(issue_status_without_pr "$u" "$n")" >/dev/null; done
+  local u us; us=$(pr_graph "$ref" | jq -r '.closingIssuesReferences.nodes[]|select(.state=="OPEN")|.url')
+  for u in $us; do track "$u" "$(issue_status_without_pr "$u" "$n")" >/dev/null; done
   log "closed PR $r#$n (its open issues moved back unless another open PR still covers them)"
 }
 cmd_pr_reopen() {
@@ -663,7 +665,8 @@ cmd_pr() {
     list|ls)    gh pr list -R "$REPO" "$@";;
     edit)       parse_ref "$1"; shift; gh pr edit "$RN" -R "$RR" "$@" >/dev/null; log "updated PR #$RN";;
     ready)      parse_ref "$1"; gh pr ready "$RN" -R "$RR" >/dev/null; track "https://github.com/$RR/pull/$RN" "$ST_REVIEW" >/dev/null
-                local u; for u in $(pr_graph "$1" | jq -r '.closingIssuesReferences.nodes[].url'); do track "$u" "$ST_REVIEW" >/dev/null; done; log "PR #$RN ready for review";;
+                local u us; us=$(pr_graph "$1" | jq -r '.closingIssuesReferences.nodes[].url')
+                for u in $us; do track "$u" "$ST_REVIEW" >/dev/null; done; log "PR #$RN ready for review";;
     comment)    parse_ref "$1"; gh pr comment "$RN" -R "$RR" --body "$2" >/dev/null; log "commented on PR #$RN";;
     review)     parse_ref "$1"; shift; gh pr review "$RN" -R "$RR" "$@";;
     merge)      cmd_pr_merge "$@";;
@@ -835,7 +838,8 @@ cmd_plan() {
   jq -e . >/dev/null <<<"$j" || die "plan: invalid JSON"
   local mt; mt=$(jq -r '.milestone.title // empty' <<<"$j")
   if [[ -n $mt ]]; then
-    if milestones_json | jq -e --arg t "$mt" 'select(.title==$t)' >/dev/null 2>&1 && [[ -n $(milestones_json | jq -r --arg t "$mt" 'select(.title==$t)|.number') ]]; then log "milestone '$mt' exists"
+    local mn; mn=$(milestones_json | jq -r --arg t "$mt" 'select(.title==$t)|.number')  # a failed listing stops plan
+    if [[ -n $mn ]]; then log "milestone '$mt' exists"
     else local ma=(create "$mt"); [[ -n $(jq -r '.milestone.due // empty' <<<"$j") ]] && ma+=(--due "$(jq -r .milestone.due <<<"$j")")
       [[ -n $(jq -r '.milestone.description // empty' <<<"$j") ]] && ma+=(--description "$(jq -r .milestone.description <<<"$j")"); cmd_milestone "${ma[@]}" >&2; fi
   fi
