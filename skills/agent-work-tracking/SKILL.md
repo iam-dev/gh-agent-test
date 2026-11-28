@@ -29,7 +29,7 @@ export GHTRACK_AGENT=<your agent name>      # e.g. agent-backend-1; stays the sa
 - For several stories at once use `$GHT plan plan.json`.
 - Bug → `$GHT bug create --title "…" --parent <task>` when it belongs to a task.
 
-**2. Claim** — `$GHT agent start <story> --branch`
+**2. Claim** — `$GHT agent start <story> --branch` (exits non-zero if the branch could not be created; the claim is still recorded, without a branch)
 Adds `agent:<name>`, sets Status *In Progress* + Agent field, moves the parent task to *In Progress*, creates and checks out
 the branch `agent/<name>/<n>-<slug>` linked in the issue's Development panel. Commit on that branch.
 

@@ -24,6 +24,8 @@ Empty bodies get a template (story: *As a … I want … so that …* + acceptan
 ```bash
 ghtrack link   --parent 12 14 15 16     # stories become sub-issues of task 12
 ghtrack link   --parent 20 14 --replace # move story 14 to task 20
+# Linking a story that already has a different parent fails (exit ≠ 0, names the current parent)
+# unless --replace is given; re-linking under the same parent is a no-op.
 ghtrack unlink --parent 12 15
 ghtrack tree 12                         # progress "2/3 done", each story's milestone, PRs
 ```
