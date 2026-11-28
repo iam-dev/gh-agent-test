@@ -18,6 +18,7 @@ VERSION="0.1.0"
 
 # ───────────────────────────── utils ─────────────────────────────
 die()  { echo "ghtrack: error: $*" >&2; exit 1; }
+fail() { local code=$1; shift; echo "ghtrack: error: $*" >&2; exit "$code"; }  # die with a specific exit code
 warn() { echo "ghtrack: warning: $*" >&2; }
 log()  { [[ ${GHTRACK_QUIET:-0} == 1 ]] || echo "• $*" >&2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
@@ -295,19 +296,22 @@ link_sub() { # parent child [--replace]
   parse_ref "$p"; pr=$RR; pn=$RN
   local a=(-X POST "repos/$pr/issues/$pn/sub_issues" -F "sub_issue_id=$cid")
   [[ $replace == --replace ]] && a+=(-F replace_parent=true)
-  local err; err=$(mktemp "${TMPDIR:-/tmp}/ghtrack.XXXXXX")
-  if gh api "${a[@]}" >/dev/null 2>"$err"; then
-    rm -f "$err"; log "linked $c as sub-issue of $p"
+  local err errtxt="" ok=1; err=$(mktemp "${TMPDIR:-/tmp}/ghtrack.XXXXXX")
+  trap 'rm -f -- "$err"' EXIT   # also covers interruption and die() before the rm below
+  gh api "${a[@]}" >/dev/null 2>"$err" || ok=0
+  errtxt=$(<"$err"); rm -f -- "$err"; trap - EXIT
+  if [[ $ok == 1 ]]; then
+    log "linked $c as sub-issue of $p"
   else
     # The API error doesn't say *which* parent the child has, so look before deciding.
     local cur; cur=$(issue_graph "$c" | jq -r '.parent.url // empty')
     if [[ -n $cur && $cur == "https://github.com/$pr/issues/$pn" ]]; then
-      rm -f "$err"; log "$c is already a sub-issue of $p"
+      log "$c is already a sub-issue of $p"
     elif [[ -n $cur ]]; then
-      rm -f "$err"; parse_ref "$cur"
+      parse_ref "$cur"
       die "$c already has parent $RR#$RN — not linked under $p (use --replace to move it)"
     else
-      cat "$err" >&2; rm -f "$err"; die "could not link $c under $p"
+      [[ -z $errtxt ]] || echo "$errtxt" >&2; die "could not link $c under $p"
     fi
   fi
   if [[ $INHERIT_MILESTONE == 1 ]]; then
@@ -534,10 +538,15 @@ cmd_pr_merge() {
   local ref=$1; shift; local method=--squash del=--delete-branch
   while [[ $# -gt 0 ]]; do case $1 in --merge) method=--merge; shift;; --rebase) method=--rebase; shift;; --squash) shift;; --keep-branch) del=""; shift;; *) die "pr merge: unknown option $1";; esac; done
   parse_ref "$ref"; local a=("$RN" -R "$RR" "$method"); [[ -n $del ]] && a+=("$del")
-  gh pr merge "${a[@]}"
-  local g; g=$(pr_graph "$ref")
-  local state; state=$(jq -r .state <<<"$g")
-  [[ $state == MERGED ]] || die "PR $RR#$RN is $state, not merged (merge queue or pending checks?) — linked issues left open; re-run 'ghtrack pr merge $ref' or 'ghtrack sync' once it has merged"
+  local g state; g=$(pr_graph "$ref"); state=$(jq -r .state <<<"$g")
+  case $state in
+    MERGED) log "PR $RR#$RN is already merged — reconciling its issues and the board" ;;
+    CLOSED) die "PR $RR#$RN is closed without being merged — linked issues left open" ;;
+    *) gh pr merge "${a[@]}"
+       g=$(pr_graph "$ref"); state=$(jq -r .state <<<"$g")
+       # exit 3 = accepted but not merged yet (merge queue / auto-merge); distinct from a failed merge.
+       [[ $state == MERGED ]] || fail 3 "PR $RR#$RN is $state, not merged yet (merge queue or auto-merge?) — linked issues left open; re-run 'ghtrack pr merge $ref' after it merges to close them and update the board" ;;
+  esac
   track "$(jq -r .url <<<"$g")" "$ST_DONE" >/dev/null
   local u; for u in $(jq -r '.closingIssuesReferences.nodes[].url' <<<"$g"); do
     # GitHub closes the issues when merging into the default branch; make sure the board + parents follow.
@@ -570,7 +579,7 @@ cmd_pr() {
 
 # ───────────────────────────── wiki ──────────────────────────────
 wiki_dir() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/ghtrack/wiki/${REPO//\//__}"; }
-wiki_git() { git -C "$(wiki_dir)" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+wiki_git() { git --literal-pathspecs -C "$(wiki_dir)" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
 wiki_sync() {
   local d; d=$(wiki_dir)
   if [[ -d $d/.git ]]; then
@@ -589,17 +598,28 @@ wiki_file() {
   local p=${1// /-} seg
   p=${p%.md}
   [[ -n $p && $p != /* && $p != *$'\n'* ]] || die "invalid wiki page name '$1'"
-  local IFS=/; for seg in $p; do
+  local parts; IFS=/ read -ra parts <<<"$p"
+  for seg in "${parts[@]}"; do
     [[ -n $seg && $seg != . && $seg != .. && $seg != .git ]] || die "invalid wiki page name '$1'"
   done
   [[ $p != */ && $p != *//* ]] || die "invalid wiki page name '$1'"
   echo "$p.md"
 }
+# wiki_file output → absolute path in the clone. Refuses symlinks anywhere on the way, since a
+# symlink committed to the wiki could otherwise redirect a read or write outside the clone.
+wiki_path() {
+  local root cur seg parts; root=$(wiki_dir); cur=$root
+  IFS=/ read -ra parts <<<"$1"
+  for seg in "${parts[@]}"; do
+    cur+=/$seg; [[ ! -L $cur ]] || die "wiki path '$1' goes through a symlink — refusing"
+  done
+  echo "$root/$1"
+}
 cmd_wiki() {
   require_repo; local sub=${1:-}; shift || true
   case $sub in
     list|ls)  wiki_sync; (cd "$(wiki_dir)" && find . -name '*.md' -not -path './.git/*' | sed 's#^\./##; s#\.md$##' | sort) ;;
-    read|view|cat) [[ $# -ge 1 ]] || die "wiki read <Page>"; local f; f=$(wiki_file "$1"); wiki_sync; f="$(wiki_dir)/$f"; [[ -f $f ]] || die "no wiki page '$1'"; cat "$f" ;;
+    read|view|cat) [[ $# -ge 1 ]] || die "wiki read <Page>"; local f; f=$(wiki_file "$1"); wiki_sync; f=$(wiki_path "$f"); [[ -f $f ]] || die "no wiki page '$1'"; cat "$f" ;;
     write|create|update|append)
       [[ $# -ge 1 ]] || die "wiki $sub <Page> [--body text | --file path | stdin] [--issue N] [--message msg]"
       local page=$1; shift; local body="" file="" msg="" issue="" have=0 fn
@@ -610,21 +630,22 @@ cmd_wiki() {
       esac; done
       [[ -n $file ]] && body=$(cat "$file")
       [[ $have == 0 ]] && body=$(cat)
-      wiki_sync; local path; path="$(wiki_dir)/$fn"
+      wiki_sync; local path; path=$(wiki_path "$fn")
       if [[ -n $issue ]]; then parse_ref "$issue"; body+=$'\n\n'"_Related: [$RR#$RN](https://github.com/$RR/issues/$RN)_"; fi
       if [[ $sub == append && -f $path ]]; then printf '\n%s\n' "$body" >>"$path"; else printf '%s\n' "$body" >"$path"; fi
       mkdir -p "$(dirname "$path")"
       wiki_git add -- "$fn"
-      if wiki_git diff --cached --quiet; then log "wiki page '$page' unchanged"; return 0; fi
-      wiki_git -c user.name="${GIT_AUTHOR_NAME:-ghtrack-$AGENT}" -c user.email="${GIT_AUTHOR_EMAIL:-ghtrack@users.noreply.github.com}" commit -q -m "${msg:-$sub $page (agent $AGENT)}"
+      if wiki_git diff --cached --quiet -- "$fn"; then log "wiki page '$page' unchanged"; return 0; fi
+      # commit only this page, even if something else is staged in the shared clone
+      wiki_git -c user.name="${GIT_AUTHOR_NAME:-ghtrack-$AGENT}" -c user.email="${GIT_AUTHOR_EMAIL:-ghtrack@users.noreply.github.com}" commit -q -m "${msg:-$sub $page (agent $AGENT)}" -- "$fn"
       wiki_git push -q; local url="https://github.com/$REPO/wiki/${fn%.md}"
       log "wiki page saved: $url"
       if [[ -n $issue ]]; then parse_ref "$issue"; gh issue comment "$RN" -R "$RR" --body "$(marker wiki) 📄 Wiki page updated: [$page]($url)" >/dev/null; fi
       echo "$url" ;;
     delete|rm)
       [[ $# -ge 1 ]] || die "wiki delete <Page> --yes"; [[ ${2:-} == --yes ]] || die "wiki delete removes the page; re-run with --yes"
-      local fn; fn=$(wiki_file "$1"); wiki_sync; [[ -f "$(wiki_dir)/$fn" ]] || die "no wiki page '$1'"
-      wiki_git rm -q -- "$fn"; wiki_git -c user.name="ghtrack-$AGENT" -c user.email="ghtrack@users.noreply.github.com" commit -q -m "delete $1 (agent $AGENT)"; wiki_git push -q; log "deleted wiki page '$1'" ;;
+      local fn; fn=$(wiki_file "$1"); wiki_sync; [[ -f "$(wiki_path "$fn")" ]] || die "no wiki page '$1'"
+      wiki_git rm -q -- "$fn"; wiki_git -c user.name="ghtrack-$AGENT" -c user.email="ghtrack@users.noreply.github.com" commit -q -m "delete $1 (agent $AGENT)" -- "$fn"; wiki_git push -q; log "deleted wiki page '$1'" ;;
     url) echo "https://github.com/$REPO/wiki" ;;
     *) die "wiki: unknown subcommand '$sub' (list|read|write|append|delete|url)";;
   esac
@@ -651,14 +672,20 @@ cmd_agent() {
         local da=("$n" -R "$r" --name "$want"); [[ -n $BASE ]] && da+=(--base "$BASE")
         if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then da+=(--checkout); fi
         if gh issue develop "${da[@]}" >/dev/null; then bname=$want; log "created linked branch $bname"
-        else bfail=$want; warn "could not create linked branch $want — work recorded without a branch"; fi
+        elif gh issue develop "$n" --list -R "$r" 2>/dev/null | awk '{print $1}' | grep -qxF -- "$want"; then
+          # The remote branch exists; only the local checkout failed (gh does both in one call).
+          bname=$want; bfail=checkout; warn "linked branch $want exists but the local checkout failed"
+        else bfail=create; warn "could not create linked branch $want — work recorded without a branch"; fi
       fi
       gh issue comment "$n" -R "$r" --body "$(marker start) 🤖 Agent \`$AGENT\` started work${bname:+ on branch \`$bname\`}.${note:+ $note}" >/dev/null
       # move parent task along
       local p; p=$(jq -r '.parent.url // empty' <<<"$g")
       if [[ -n $p ]]; then track "$p" "$ST_PROGRESS" "" "$AGENT" >/dev/null; log "parent $(jq -r '.parent.number' <<<"$g") → $ST_PROGRESS"; fi
       log "agent $AGENT is working on $r#$n"; [[ -n $bname ]] && echo "$bname"
-      [[ -z $bfail ]] || die "branch creation failed for $r#$n ($bfail); create it manually or re-run 'ghtrack agent start $ref --branch'" ;;
+      case $bfail in
+        create)   die "branch creation failed for $r#$n; create it manually or re-run 'ghtrack agent start $ref --branch'" ;;
+        checkout) die "branch $bname was created for $r#$n but checking it out failed; run: git fetch origin && git checkout $bname" ;;
+      esac ;;
     log|progress|note)
       [[ $# -ge 1 ]] || die "agent log <issue> <message>"
       parse_ref "$ref"; gh issue comment "$RN" -R "$RR" --body "$(marker log) 🤖 \`$AGENT\`: $*" >/dev/null; log "logged progress on $RR#$RN" ;;

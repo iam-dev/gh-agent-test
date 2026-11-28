@@ -17,5 +17,7 @@ ghtrack pr merge 20 [--merge|--rebase|--squash] [--keep-branch]   # closes issue
 ghtrack pr close 20 ["reason"]  # issues back to In Progress
 ```
 GitHub only auto-closes issues when the PR merges into the **default** branch; `pr merge` closes them regardless.
-`pr merge` only touches linked issues once GitHub reports the PR as `MERGED`. If the merge was queued
-(merge queue, pending checks) it exits non-zero and leaves the issues open — re-run it after the PR merges.
+`pr merge` only touches linked issues once GitHub reports the PR as `MERGED`. If the merge was only queued
+(merge queue, auto-merge) it exits **3** and leaves the issues open. Re-running it on a PR that has merged in the
+meantime skips the merge and just closes the linked issues and updates the board. A PR closed without merging
+fails with exit 1.

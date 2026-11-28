@@ -119,8 +119,15 @@ def main():
         save(); return
     if a[:2] == ["issue", "reopen"]: S["issues"][a[2]]["state"] = "OPEN"; save(); return
     if a[:2] == ["issue", "develop"]:
+        br = S.setdefault("branches", {}).setdefault(a[2], [])
+        if flag("--list"):
+            for b in br: print(f"{b}\thttps://github.com/{REPO}/tree/{b}")
+            return
         if os.environ.get("MOCK_FAIL_DEVELOP"):
             print("gh: could not create linked branch (HTTP 422)", file=sys.stderr); sys.exit(1)
+        br.append(opt("--name")); save()
+        if os.environ.get("MOCK_FAIL_CHECKOUT") and flag("--checkout"):
+            print("error: local checkout failed", file=sys.stderr); sys.exit(1)
         return
     if a[:2] == ["issue", "list"]:
         res = []
@@ -142,6 +149,10 @@ def main():
         save(); print(purl(n)); return
     if a[:2] == ["pr", "merge"]:
         pr = S["prs"][a[2]]
+        if pr["state"] == "MERGED":
+            print(f"X Pull request #{a[2]} was already merged", file=sys.stderr); sys.exit(1)
+        if pr["state"] == "CLOSED":
+            print(f"X Pull request #{a[2]} is closed", file=sys.stderr); sys.exit(1)
         if os.environ.get("MOCK_MERGE_QUEUE"): return  # queued: gh exits 0, PR stays OPEN
         pr["state"] = "MERGED"
         for c in pr["closes"]: S["issues"][str(c)]["state"] = "CLOSED"
@@ -189,6 +200,8 @@ def main():
                       "closingIssuesReferences": {"nodes": [{"number": c, "url": iurl(c), "state": S["issues"][str(c)]["state"],
                           "milestone": issue_graph(c)["milestone"]} for c in p["closes"]]}}}}}); return
             if "issue(number" in q:
+                if os.environ.get("MOCK_FAIL_GRAPHQL"):
+                    print("gh: HTTP 502", file=sys.stderr); sys.exit(1)
                 emit({"data": {"repository": {"issue": issue_graph(int(fs["n"]))}}}); return
             if "fields(first" in q:
                 emit({"data": {"node": {"fields": {"nodes": S["fields"]}}}}); return

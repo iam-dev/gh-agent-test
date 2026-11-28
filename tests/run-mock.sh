@@ -166,4 +166,58 @@ check "read:project only → fails" '[[ $r != 0 ]] && grep -q "lacks the .projec
 r=$(MOCK_SCOPES="repo, project" rc "$GHTRACK" doctor)
 check "project scope → passes" '[[ $r == 0 ]] && ! grep -q "lacks" "$tmp/out.txt"'
 
+# ───────────── PR #1 review follow-ups (GH-01 … GH-05) ─────────────
+echo "GH-01 wiki refuses symlinked destinations"
+echo "outside" >"$XDG_CACHE_HOME/ghtrack/outside.md"; mkdir -p "$tmp/outdir"
+ln -s ../../outside.md "$wd/Linked.md"; ln -s "$tmp/outdir" "$wd/ext"
+r=$(rc "$GHTRACK" wiki read Linked)
+check "read through symlinked file rejected" '[[ $r != 0 ]] && ! grep -q outside "$tmp/out.txt"'
+r=$(rc "$GHTRACK" wiki write Linked --body pwned)
+check "write through symlinked file rejected" '[[ $r != 0 ]] && [[ $(cat "$XDG_CACHE_HOME/ghtrack/outside.md") == outside ]]'
+r=$(rc "$GHTRACK" wiki write ext/Page --body pwned)
+check "write through symlinked directory rejected" '[[ $r != 0 ]] && [[ ! -e $tmp/outdir/Page.md ]]'
+rm -f "$wd/Linked.md" "$wd/ext"
+
+echo "GH-02 wiki page names are literal paths, not git pathspecs"
+echo untracked >"$wd/Other.md"
+r=$(rc "$GHTRACK" wiki write "O[t]her" --body x)
+check "write commits only the requested page" '[[ $r == 0 ]] && [[ $(git -C "$wd" show --name-only --format= HEAD) == "O[t]her.md" ]]'
+rm -f "$wd/Other.md"
+(cd "$wd" && echo kept >Other.md && git add Other.md && git -c user.name=t -c user.email=t@t commit -q -m other && git push -q origin HEAD 2>/dev/null)
+r=$(rc "$GHTRACK" wiki delete "O[t]her" --yes)
+check "delete removes only the requested page" '[[ $r == 0 ]] && git -C "$wd" cat-file -e HEAD:Other.md && ! git -C "$wd" cat-file -e "HEAD:O[t]her.md" 2>/dev/null'
+
+echo "GH-03 pr merge: queued, then merged asynchronously, then reconciled"
+q2=$(num story create --title "Async merge story")
+p2=$(num pr create --issues "$q2" --head agent/x/q2)
+r=$(MOCK_MERGE_QUEUE=1 rc "$GHTRACK" pr merge "$p2")
+check "queued merge exits 3" '[[ $r == 3 ]]'
+python3 -c "import json;S=json.load(open('$MOCK_STATE'));S['prs']['$p2']['state']='MERGED';S['issues']['$q2']['state']='CLOSED';json.dump(S,open('$MOCK_STATE','w'))"
+merges=$(grep -c '^gh pr merge' "$MOCK_LOG")
+r=$(rc "$GHTRACK" pr merge "$p2")
+check "re-run on a merged PR succeeds" '[[ $r == 0 ]]'
+check "re-run does not attempt another merge" '[[ $(grep -c "^gh pr merge" "$MOCK_LOG") == "$merges" ]]'
+pc "issue and PR reconciled to Done" '(S["items"]["https://github.com/o/r/issues/'"$q2"'"]["F_STATUS"],S["items"]["https://github.com/o/r/pull/'"$p2"'"]["F_STATUS"]) == ("o_done","o_done")'
+q3=$(num story create --title "Rejected PR story"); p3=$(num pr create --issues "$q3" --head agent/x/q3)
+python3 -c "import json;S=json.load(open('$MOCK_STATE'));S['prs']['$p3']['state']='CLOSED';json.dump(S,open('$MOCK_STATE','w'))"
+r=$(rc "$GHTRACK" pr merge "$p3")
+check "closed-unmerged PR fails with a different code" '[[ $r != 0 && $r != 3 ]]'
+pc "its issue stays open" 'S["issues"]["'"$q3"'"]["state"] == "OPEN"'
+
+echo "GH-04 branch created but local checkout fails"
+git init -q "$tmp/work"
+b2=$(num story create --title "Checkout fails")
+r=$(cd "$tmp/work" && MOCK_FAIL_CHECKOUT=1 rc "$GHTRACK" agent start "$b2" --branch)
+check "exits non-zero" '[[ $r != 0 ]]'
+check "prints the branch that exists" 'grep -q "agent/agent-1/$b2-checkout-fails" "$tmp/out.txt"'
+check "error says checkout failed" 'grep -qi "checkout" "$tmp/err.txt"'
+pc "start comment names the branch" '"agent/agent-1/'"$b2"'-checkout-fails" in S["comments"]["'"$b2"'"][-1]'
+
+echo "GH-05 temp file removed when the parent lookup also fails"
+export TMPDIR="$tmp/tmpdir2"; mkdir -p "$TMPDIR"
+r=$(MOCK_FAIL_GRAPHQL=1 rc "$GHTRACK" link --parent "$t2" "$c")
+check "exits non-zero" '[[ $r != 0 ]]'
+check "no temp files left behind" '[[ -z $(ls -A "$TMPDIR") ]]'
+unset TMPDIR
+
 echo; echo "$pass passed, $fail failed"; [[ $fail == 0 ]]

@@ -12,5 +12,6 @@ ghtrack wiki delete "Old page" --yes
 ghtrack wiki url
 ```
 Page names map to files: spaces → `-`, `.md` added. Names may use `/` for sub-folders but cannot be absolute or
-contain `.`, `..`, `.git` or empty segments. If the local clone cannot be updated from GitHub, wiki commands stop
-before changing anything. `--issue N` appends a "Related" link on the page and comments the page URL on the issue, so docs stay linked to work.
+contain `.`, `..`, `.git` or empty segments, and are used literally (`*` or `[x]` are not patterns). Paths that pass
+through a symlink in the clone are refused. Each write or delete commits only its own page. If the local clone
+cannot be updated from GitHub, wiki commands stop before changing anything. `--issue N` appends a "Related" link on the page and comments the page URL on the issue, so docs stay linked to work.
