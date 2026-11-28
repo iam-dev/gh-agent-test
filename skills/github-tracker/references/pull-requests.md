@@ -1,0 +1,19 @@
+# Pull requests
+
+```bash
+ghtrack pr create --issues 14,15 [--title "…"] [--body "…"] [--draft] [--base main] [--head agent/agent-1/14-reset]
+```
+Does, in one step: body with `Closes #14`, `Closes #15`, `Part of #<task>`; milestone from the issues; `agent:<name>` label;
+PR on the board (*In Review*, or *In Progress* if draft); issues moved to *In Review*; a comment on each issue linking the PR.
+Title defaults to the first issue's title.
+
+```bash
+ghtrack pr ready 20            # draft → review, board follows
+ghtrack pr view 20             # gh view + list of closing issues
+ghtrack pr list [gh pr list flags]
+ghtrack pr edit 20 --add-reviewer someone
+ghtrack pr comment 20 "…" | review 20 --approve | checks 20
+ghtrack pr merge 20 [--merge|--rebase|--squash] [--keep-branch]   # closes issues, Done, task roll-up
+ghtrack pr close 20 ["reason"]  # issues back to In Progress
+```
+GitHub only auto-closes issues when the PR merges into the **default** branch; `pr merge` closes them regardless.

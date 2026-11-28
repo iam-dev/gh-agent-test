@@ -1,0 +1,843 @@
+#!/usr/bin/env bash
+# ghtrack — GitHub tracking toolkit for AI agents.
+#
+# Keeps Milestones ⇄ User stories ⇄ Tasks ⇄ Project (v2) items ⇄ PRs ⇄ Agent
+# linked automatically, using only the official `gh` CLI and `jq`.
+#
+# Hierarchy (default model):
+#   Milestone ──contains──▶ Story issues            (issue.milestone)
+#   Task issue ──parent of──▶ Story issues          (GitHub sub-issues)
+#   Task / Story / Bug ──item in──▶ Project v2      (Status, Type, Agent fields)
+#   PR ──closes──▶ Story / Task issues              ("Closes #N" + Development link)
+#   Agent ──works on──▶ issue / PR                  (agent:<name> label, Agent field, comment trail)
+#
+# License: MIT
+set -euo pipefail
+
+VERSION="0.1.0"
+
+# ───────────────────────────── utils ─────────────────────────────
+die()  { echo "ghtrack: error: $*" >&2; exit 1; }
+warn() { echo "ghtrack: warning: $*" >&2; }
+log()  { [[ ${GHTRACK_QUIET:-0} == 1 ]] || echo "• $*" >&2; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40; }
+join_by() { local IFS="$1"; shift; echo "$*"; }
+marker() { printf '<!-- ghtrack:agent=%s event=%s -->' "$AGENT" "$1"; }
+
+# ──────────────────────────── config ─────────────────────────────
+# Precedence: environment > .ghtrack file (searched upward from $PWD) > defaults.
+# The file is parsed as KEY=VALUE lines; it is never sourced/executed.
+CONFIG_FILE=""
+load_config() {
+  local d=$PWD k v
+  while :; do
+    if [[ -f $d/.ghtrack ]]; then CONFIG_FILE=$d/.ghtrack; break; fi
+    [[ $d == / ]] && break
+    d=$(dirname "$d")
+  done
+  if [[ -n $CONFIG_FILE ]]; then
+    while IFS='=' read -r k v || [[ -n $k ]]; do
+      [[ $k =~ ^GHTRACK_[A-Z_]+$ ]] || continue
+      v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+      [[ -z ${!k:-} ]] && export "$k=$v"
+    done <"$CONFIG_FILE"
+  fi
+  REPO=${GHTRACK_REPO:-}
+  if [[ -z $REPO ]]; then
+    REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
+  fi
+  PROJECT_OWNER=${GHTRACK_PROJECT_OWNER:-${REPO%%/*}}
+  PROJECT_NUMBER=${GHTRACK_PROJECT_NUMBER:-}
+  AGENT=${GHTRACK_AGENT:-agent}
+  ASSIGNEE=${GHTRACK_ASSIGNEE:-}
+  BASE=${GHTRACK_BASE:-}
+  ST_TODO=${GHTRACK_STATUS_TODO:-Todo}
+  ST_PROGRESS=${GHTRACK_STATUS_IN_PROGRESS:-In Progress}
+  ST_REVIEW=${GHTRACK_STATUS_IN_REVIEW:-In Review}
+  ST_BLOCKED=${GHTRACK_STATUS_BLOCKED:-Blocked}
+  ST_DONE=${GHTRACK_STATUS_DONE:-Done}
+  AUTOCLOSE_PARENT=${GHTRACK_AUTOCLOSE_PARENT:-1}
+  INHERIT_MILESTONE=${GHTRACK_INHERIT_MILESTONE:-1}
+}
+require_repo() { [[ -n $REPO ]] || die "no repository: set GHTRACK_REPO=owner/name, add it to .ghtrack, or run inside a clone"; }
+OWNER() { echo "${REPO%%/*}"; }
+NAME()  { echo "${REPO##*/}"; }
+
+# ───────────────────────────── refs ──────────────────────────────
+# Accepts: 12  #12  owner/repo#12  https://github.com/owner/repo/issues/12 (or /pull/12)
+RR=""; RN=""
+parse_ref() {
+  local r=$1
+  case $r in
+    https://github.com/*/*/issues/*|https://github.com/*/*/pull/*)
+      RR=$(sed -E 's#^https://github.com/([^/]+/[^/]+)/.*#\1#' <<<"$r"); RN=${r##*/}; RN=${RN%%[#?]*} ;;
+    */*\#*) RR=${r%%#*}; RN=${r##*#} ;;
+    \#*)    RR=$REPO; RN=${r#\#} ;;
+    *)      RR=$REPO; RN=$r ;;
+  esac
+  [[ $RN =~ ^[0-9]+$ ]] || die "invalid issue/PR reference: '$r'"
+}
+issue_url() { parse_ref "$1"; echo "https://github.com/$RR/issues/$RN"; }
+issue_dbid() { parse_ref "$1"; gh api "repos/$RR/issues/$RN" --jq .id; }
+
+# ──────────────────────────── labels ─────────────────────────────
+declare -A LABEL_DONE=()
+ensure_label() { # name color description
+  local repo=${4:-$REPO}
+  [[ -n ${LABEL_DONE["$repo|$1"]:-} ]] && return 0
+  gh label create "$1" -R "$repo" --color "$2" --description "$3" >/dev/null 2>&1 || true
+  LABEL_DONE["$repo|$1"]=1
+}
+type_label() { echo "type:$1"; }
+ensure_type_labels() {
+  ensure_label "type:task"  "1D76DB" "Task — parent work item tracked on the project board" "${1:-}"
+  ensure_label "type:story" "0E8A16" "User story — sub-issue of a task, grouped by milestone" "${1:-}"
+  ensure_label "type:bug"   "D73A4A" "Bug" "${1:-}"
+  ensure_label "status:blocked" "B60205" "Blocked — see latest agent comment" "${1:-}"
+}
+agent_label() { echo "agent:${1:-$AGENT}"; }
+ensure_agent_label() { ensure_label "$(agent_label "${1:-}")" "5319E7" "Worked on by AI agent ${1:-$AGENT}" "${2:-}"; }
+
+# ─────────────────────────── project v2 ──────────────────────────
+PROJ_ID=""; FIELDS_JSON=""
+have_project() { [[ -n $PROJECT_NUMBER ]]; }
+require_project() { have_project || die "no project configured: set GHTRACK_PROJECT_NUMBER (and GHTRACK_PROJECT_OWNER) or run 'ghtrack init'"; }
+FIELDS_Q='query($id:ID!){node(id:$id){... on ProjectV2{fields(first:100){nodes{
+  ... on ProjectV2FieldCommon{id name dataType}
+  ... on ProjectV2SingleSelectField{options{id name}}
+  ... on ProjectV2IterationField{configuration{iterations{id title startDate}}}}}}}}'
+ensure_proj() {
+  require_project
+  if [[ -z $PROJ_ID ]]; then
+    PROJ_ID=$(gh project view "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --format json --jq .id) \
+      || die "cannot open project $PROJECT_OWNER/$PROJECT_NUMBER (token needs the 'project' scope)"
+  fi
+  if [[ -z $FIELDS_JSON ]]; then refresh_fields; fi
+}
+refresh_fields() { FIELDS_JSON=$(gh api graphql -f query="$FIELDS_Q" -f id="$PROJ_ID" --jq '.data.node.fields.nodes'); }
+field_json() { jq -c --arg n "$1" 'map(select((.name//"")|ascii_downcase==($n|ascii_downcase)))|first // empty' <<<"$FIELDS_JSON"; }
+field_has_option() { local f; f=$(field_json "$1"); [[ -n $f ]] && jq -e --arg v "$2" '(.options//[])|any(.name|ascii_downcase==($v|ascii_downcase))' <<<"$f" >/dev/null; }
+
+# item_add URL → prints project item id (idempotent: returns existing item)
+item_add() {
+  ensure_proj
+  gh project item-add "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --url "$1" --format json --jq .id
+}
+
+# set_field ITEM_ID FIELD_NAME VALUE   (VALUE "" clears the field)
+set_field() {
+  local item=$1 name=$2 val=$3 f fid dtype oid
+  ensure_proj
+  f=$(field_json "$name")
+  [[ -n $f ]] || { warn "project has no field '$name' (run 'ghtrack init') — skipped"; return 1; }
+  fid=$(jq -r .id <<<"$f"); dtype=$(jq -r '.dataType // ""' <<<"$f")
+  if [[ -z $val ]]; then
+    gh project item-edit --id "$item" --project-id "$PROJ_ID" --field-id "$fid" --clear >/dev/null; return 0
+  fi
+  case $dtype in
+    SINGLE_SELECT)
+      oid=$(jq -r --arg v "$val" '(.options//[])|map(select(.name|ascii_downcase==($v|ascii_downcase)))|first|.id // empty' <<<"$f")
+      [[ -n $oid ]] || { warn "field '$name' has no option '$val' (options: $(jq -r '[.options[].name]|join(", ")' <<<"$f"))"; return 1; }
+      gh project item-edit --id "$item" --project-id "$PROJ_ID" --field-id "$fid" --single-select-option-id "$oid" >/dev/null ;;
+    TEXT)   gh project item-edit --id "$item" --project-id "$PROJ_ID" --field-id "$fid" --text "$val" >/dev/null ;;
+    NUMBER) gh project item-edit --id "$item" --project-id "$PROJ_ID" --field-id "$fid" --number "$val" >/dev/null ;;
+    DATE)   gh project item-edit --id "$item" --project-id "$PROJ_ID" --field-id "$fid" --date "$val" >/dev/null ;;
+    ITERATION)
+      oid=$(jq -r --arg v "$val" '.configuration.iterations|map(select(.title|ascii_downcase==($v|ascii_downcase)))|first|.id // empty' <<<"$f")
+      [[ -n $oid ]] || { warn "no iteration '$val' in field '$name'"; return 1; }
+      gh project item-edit --id "$item" --project-id "$PROJ_ID" --field-id "$fid" --iteration-id "$oid" >/dev/null ;;
+    *) warn "field '$name' ($dtype) is managed by GitHub and can't be set"; return 1 ;;
+  esac
+}
+
+# set_status ITEM STATUS — with graceful fallback when the board lacks a column
+set_status() {
+  local item=$1 st=$2
+  ensure_proj
+  if field_has_option Status "$st"; then set_field "$item" Status "$st"; return; fi
+  case $st in
+    "$ST_REVIEW")  field_has_option Status "$ST_PROGRESS" && { log "board has no '$st' column → using '$ST_PROGRESS'"; set_field "$item" Status "$ST_PROGRESS"; } ;;
+    "$ST_BLOCKED") log "board has no '$st' column → status unchanged (label status:blocked is set)" ;;
+    *) warn "board Status has no option '$st'" ;;
+  esac
+}
+
+# track URL [status] [type] [agent] → adds to project and sets fields; prints item id
+track() {
+  local url=$1 st=${2:-} ty=${3:-} ag=${4:-} item
+  have_project || { warn "no project configured — '$url' not added to a board"; return 0; }
+  item=$(item_add "$url")
+  [[ -n $st ]] && set_status "$item" "$st"
+  if [[ -n $ty ]] && [[ -n $(field_json Type) ]]; then set_field "$item" Type "${ty^}" || true; fi
+  if [[ -n $ag ]] && [[ -n $(field_json Agent) ]]; then set_field "$item" Agent "$ag" || true; fi
+  echo "$item"
+}
+
+# ──────────────────────────── issues ─────────────────────────────
+ISSUE_Q='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
+  id number title state url milestone{title number dueOn}
+  labels(first:30){nodes{name}} assignees(first:10){nodes{login}}
+  parent{number title state url}
+  subIssues(first:100){nodes{number title state url milestone{title} labels(first:20){nodes{name}}}}
+  subIssuesSummary{total completed percentCompleted}
+  closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{number title state url isDraft}}
+  projectItems(first:20){nodes{id project{number title owner{... on User{login} ... on Organization{login}}}
+    status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}'
+issue_graph() { parse_ref "$1"; gh api graphql -H 'GraphQL-Features: sub_issues' -f query="$ISSUE_Q" -F o="${RR%%/*}" -F r="${RR##*/}" -F n="$RN" --jq '.data.repository.issue'; }
+issue_type() { jq -r '[.labels.nodes[].name|select(startswith("type:"))|sub("type:";"")]|first // ""' <<<"$1"; }
+
+default_body() {
+  case $1 in
+    story) printf '## User story\nAs a **<role>**, I want **<goal>**, so that **<benefit>**.\n\n## Acceptance criteria\n- [ ] \n' ;;
+    task)  printf '## Goal\n\n## User stories\nTracked as sub-issues of this task.\n\n## Definition of done\n- [ ] All sub-issues closed\n- [ ] PR(s) merged\n' ;;
+    bug)   printf '## Steps to reproduce\n\n## Expected\n\n## Actual\n' ;;
+    *)     printf '' ;;
+  esac
+}
+
+cmd_issue_create() {
+  local type="" title="" body="" body_file="" milestone="" parent="" status="$ST_TODO" assignee="" agent="" args=() labels=()
+  while [[ $# -gt 0 ]]; do case $1 in
+    --type|-t) type=$2; shift 2;;          --title) title=$2; shift 2;;
+    --body|-b) body=$2; shift 2;;          --body-file|-F) body_file=$2; shift 2;;
+    --milestone|-m) milestone=$2; shift 2;; --parent|-p) parent=$2; shift 2;;
+    --label|-l) labels+=("$2"); shift 2;;  --status|-s) status=$2; shift 2;;
+    --assignee|-a) assignee=$2; shift 2;;  --agent) agent=$2; shift 2;;
+    *) [[ -z $title ]] && { title=$1; shift; continue; }; die "issue create: unknown option $1";;
+  esac; done
+  [[ -n $title ]] || die "issue create: --title is required"
+  [[ -z $type || $type =~ ^(task|story|bug)$ ]] || die "--type must be task, story or bug"
+  [[ -n $body_file ]] && body=$(cat "$body_file")
+  [[ -z $body && -n $type ]] && body=$(default_body "$type")
+  if [[ -n $type ]]; then ensure_type_labels; labels+=("type:$type"); fi
+  if [[ -n $agent ]]; then ensure_agent_label "$agent"; labels+=("$(agent_label "$agent")"); fi
+  # inherit milestone from parent if none given
+  if [[ -z $milestone && -n $parent && $INHERIT_MILESTONE == 1 ]]; then
+    milestone=$(issue_graph "$parent" | jq -r '.milestone.title // empty')
+    [[ -n $milestone ]] && log "inheriting milestone '$milestone' from parent $parent"
+  fi
+  args=(-R "$REPO" --title "$title" --body "$body")
+  local l; for l in "${labels[@]}"; do args+=(--label "$l"); done
+  [[ -n $milestone ]] && args+=(--milestone "$(milestone_title "$milestone")")
+  [[ -n $assignee ]] && args+=(--assignee "$assignee")
+  local url num
+  url=$(gh issue create "${args[@]}")
+  num=${url##*/}
+  log "created issue #$num ($url)"
+  [[ -n $parent ]] && link_sub "$parent" "$num"
+  track "$url" "$status" "$type" "$agent" >/dev/null
+  echo "$url"
+}
+
+cmd_issue_edit() {
+  local ref=$1; shift; local args=() status="" type="" agent=""
+  while [[ $# -gt 0 ]]; do case $1 in
+    --title) args+=(--title "$2"); shift 2;;  --body|-b) args+=(--body "$2"); shift 2;;
+    --body-file|-F) args+=(--body-file "$2"); shift 2;;
+    --add-label) args+=(--add-label "$2"); shift 2;; --remove-label) args+=(--remove-label "$2"); shift 2;;
+    --milestone|-m) args+=(--milestone "$(milestone_title "$2")"); shift 2;; --remove-milestone) args+=(--remove-milestone); shift;;
+    --add-assignee) args+=(--add-assignee "$2"); shift 2;; --remove-assignee) args+=(--remove-assignee "$2"); shift 2;;
+    --type) type=$2; ensure_type_labels; args+=(--add-label "type:$2"); shift 2;;
+    --status|-s) status=$2; shift 2;; --agent) agent=$2; shift 2;;
+    *) die "issue edit: unknown option $1";;
+  esac; done
+  parse_ref "$ref"
+  if [[ ${#args[@]} -gt 0 ]]; then gh issue edit "$RN" -R "$RR" "${args[@]}" >/dev/null; fi
+  if [[ -n $status || -n $type || -n $agent ]]; then track "$(issue_url "$ref")" "$status" "$type" "$agent" >/dev/null; fi
+  log "updated $RR#$RN"
+}
+
+cmd_issue_close() {
+  local ref=$1; shift; local reason="completed" comment=""
+  while [[ $# -gt 0 ]]; do case $1 in
+    --reason|-r) reason=$2; shift 2;; --comment|-c) comment=$2; shift 2;; *) die "issue close: unknown option $1";;
+  esac; done
+  parse_ref "$ref"
+  local a=(-R "$RR" --reason "$reason"); [[ -n $comment ]] && a+=(--comment "$comment")
+  gh issue close "$RN" "${a[@]}" >/dev/null
+  track "$(issue_url "$ref")" "$ST_DONE" >/dev/null
+  log "closed $RR#$RN ($reason)"
+  rollup_parent "$ref"
+}
+
+cmd_issue_list() {
+  local args=(-R "$REPO" --limit 200) json=0
+  while [[ $# -gt 0 ]]; do case $1 in
+    --type|-t) args+=(--label "type:$2"); shift 2;; --agent) args+=(--label "$(agent_label "$2")"); shift 2;;
+    --milestone|-m) args+=(--milestone "$(milestone_title "$2")"); shift 2;; --state) args+=(--state "$2"); shift 2;;
+    --label|-l) args+=(--label "$2"); shift 2;; --json) json=1; shift;; *) args+=("$1"); shift;;
+  esac; done
+  if [[ $json == 1 ]]; then gh issue list "${args[@]}" --json number,title,state,labels,milestone,url
+  else gh issue list "${args[@]}" --json number,title,state,labels,milestone \
+    --jq '.[]|"#\(.number)\t\(.state)\t[\([.labels[].name|select(startswith("type:"))]|join(","))]\t\(.milestone.title // "-")\t\(.title)"'; fi
+}
+
+cmd_issue() {
+  require_repo; local sub=${1:-}; shift || true
+  case $sub in
+    create|new) cmd_issue_create "$@";;
+    view|show)  [[ $# -ge 1 ]] || die "issue view <ref>"; cmd_tree "$@";;
+    list|ls)    cmd_issue_list "$@";;
+    edit|update) [[ $# -ge 1 ]] || die "issue edit <ref> [options]"; cmd_issue_edit "$@";;
+    close)      [[ $# -ge 1 ]] || die "issue close <ref>"; cmd_issue_close "$@";;
+    reopen)     parse_ref "$1"; gh issue reopen "$RN" -R "$RR" >/dev/null; track "$(issue_url "$1")" "$ST_TODO" >/dev/null; log "reopened $RR#$RN";;
+    comment)    parse_ref "$1"; gh issue comment "$RN" -R "$RR" --body "$2" >/dev/null; log "commented on $RR#$RN";;
+    delete|rm)  parse_ref "$1"; [[ ${2:-} == --yes ]] || die "issue delete is permanent; re-run with --yes"; gh issue delete "$RN" -R "$RR" --yes; log "deleted $RR#$RN";;
+    *) die "issue: unknown subcommand '$sub' (create|view|list|edit|close|reopen|comment|delete)";;
+  esac
+}
+
+# ────────────────────────── sub-issues ───────────────────────────
+link_sub() { # parent child [--replace]
+  local p=$1 c=$2 replace=${3:-} cid pr pn
+  cid=$(issue_dbid "$c")
+  parse_ref "$p"; pr=$RR; pn=$RN
+  local a=(-X POST "repos/$pr/issues/$pn/sub_issues" -F "sub_issue_id=$cid")
+  [[ $replace == --replace ]] && a+=(-F replace_parent=true)
+  if gh api "${a[@]}" >/dev/null 2>/tmp/ghtrack.err.$$; then
+    log "linked $c as sub-issue of $p"
+  else
+    if grep -qi "already" /tmp/ghtrack.err.$$; then log "$c is already linked (use --replace to move it to $p)"
+    else cat /tmp/ghtrack.err.$$ >&2; rm -f /tmp/ghtrack.err.$$; die "could not link $c under $p"; fi
+  fi
+  rm -f /tmp/ghtrack.err.$$
+  if [[ $INHERIT_MILESTONE == 1 ]]; then
+    local pm cm; pm=$(issue_graph "$p" | jq -r '.milestone.title // empty'); cm=$(issue_graph "$c" | jq -r '.milestone.title // empty')
+    if [[ -n $pm && -z $cm ]]; then parse_ref "$c"; gh issue edit "$RN" -R "$RR" --milestone "$pm" >/dev/null; log "set milestone '$pm' on $c (inherited)"; fi
+  fi
+}
+cmd_link() {
+  require_repo; local parent="" replace="" children=()
+  while [[ $# -gt 0 ]]; do case $1 in
+    --parent|-p) parent=$2; shift 2;; --child|-c) children+=("$2"); shift 2;; --replace) replace=--replace; shift;;
+    *) children+=("$1"); shift;;
+  esac; done
+  [[ -n $parent && ${#children[@]} -gt 0 ]] || die "usage: ghtrack link --parent <task> <story>... [--replace]"
+  local c; for c in "${children[@]}"; do link_sub "$parent" "$c" "$replace"; track "$(issue_url "$c")" >/dev/null; done
+  track "$(issue_url "$parent")" >/dev/null
+}
+cmd_unlink() {
+  require_repo; local parent="" children=()
+  while [[ $# -gt 0 ]]; do case $1 in --parent|-p) parent=$2; shift 2;; --child|-c) children+=("$2"); shift 2;; *) children+=("$1"); shift;; esac; done
+  [[ -n $parent && ${#children[@]} -gt 0 ]] || die "usage: ghtrack unlink --parent <task> <story>..."
+  local c cid; for c in "${children[@]}"; do
+    cid=$(issue_dbid "$c"); parse_ref "$parent"
+    gh api -X DELETE "repos/$RR/issues/$RN/sub_issue" -F "sub_issue_id=$cid" >/dev/null; log "unlinked $c from $parent"
+  done
+}
+# Close the parent automatically once all its sub-issues are closed.
+rollup_parent() {
+  [[ $AUTOCLOSE_PARENT == 1 ]] || return 0
+  local g p total done_; g=$(issue_graph "$1"); p=$(jq -r '.parent.number // empty' <<<"$g")
+  [[ -n $p ]] || return 0
+  local pr; pr=$(jq -r '.parent.url' <<<"$g" | sed -E 's#^https://github.com/([^/]+/[^/]+)/.*#\1#')
+  local pg; pg=$(issue_graph "$pr#$p")
+  [[ $(jq -r .state <<<"$pg") == OPEN ]] || return 0
+  total=$(jq -r '.subIssuesSummary.total' <<<"$pg"); done_=$(jq -r '.subIssuesSummary.completed' <<<"$pg")
+  if [[ $total -gt 0 && $total == "$done_" ]]; then
+    gh issue close "$p" -R "$pr" --reason completed --comment "$(marker rollup) All $total sub-issues are closed — closing this task automatically." >/dev/null
+    track "https://github.com/$pr/issues/$p" "$ST_DONE" >/dev/null
+    log "auto-closed parent $pr#$p (all $total sub-issues done)"
+  else
+    log "parent $pr#$p progress: $done_/$total sub-issues closed"
+  fi
+}
+
+# ───────────────────────────── tree ──────────────────────────────
+cmd_tree() {
+  require_repo; local ref=$1 json=${2:-}; local g; g=$(issue_graph "$ref")
+  [[ $g != null ]] || die "issue $ref not found"
+  if [[ $json == --json ]]; then echo "$g"; return; fi
+  jq -r '
+    def st: if .state=="OPEN" then "○" else "●" end;
+    "\(st) #\(.number) [\([.labels.nodes[].name|select(startswith("type:"))|sub("type:";"")]|join(",") )] \(.title)",
+    "   milestone: \(.milestone.title // "-")   assignees: \([.assignees.nodes[].login]|join(",")|if .=="" then "-" else . end)",
+    "   agents:    \([.labels.nodes[].name|select(startswith("agent:"))|sub("agent:";"")]|join(",")|if .=="" then "-" else . end)",
+    "   board:     \([.projectItems.nodes[]|"\(.project.title) → \(.status.name // "no status")"]|join("; ")|if .=="" then "not on a project" else . end)",
+    (if .parent then "   parent:    #\(.parent.number) \(.parent.title) (\(.parent.state))" else empty end),
+    (if .subIssuesSummary.total>0 then "   sub-issues: \(.subIssuesSummary.completed)/\(.subIssuesSummary.total) done (\(.subIssuesSummary.percentCompleted)%)" else empty end),
+    (.subIssues.nodes[]|"     \(st) #\(.number) \(.title)  [milestone: \(.milestone.title // "-")]"),
+    (if (.closedByPullRequestsReferences.nodes|length)>0 then "   pull requests:" else empty end),
+    (.closedByPullRequestsReferences.nodes[]|"     #\(.number) \(.state)\(if .isDraft then " (draft)" else "" end) \(.title)")
+  ' <<<"$g"
+}
+
+# ────────────────────────── milestones ───────────────────────────
+milestones_json() { gh api "repos/$REPO/milestones?state=all&per_page=100" --paginate --jq '.[]'; }
+milestone_number() { # title or number → number
+  local m=$1; m=${m#\#}
+  if [[ $m =~ ^[0-9]+$ ]] && gh api "repos/$REPO/milestones/$m" >/dev/null 2>&1; then echo "$m"; return; fi
+  local n; n=$(milestones_json | jq -r --arg t "$1" 'select(.title==$t)|.number' | head -1)
+  [[ -n $n ]] || die "milestone '$1' not found"; echo "$n"
+}
+milestone_title() { # title or number → title (gh issue --milestone wants a title)
+  local m=$1
+  if [[ $m =~ ^#?[0-9]+$ ]]; then
+    local t; t=$(gh api "repos/$REPO/milestones/${m#\#}" --jq .title 2>/dev/null || true)
+    [[ -n $t ]] && { echo "$t"; return; }
+  fi
+  echo "$m"
+}
+cmd_milestone() {
+  require_repo; local sub=${1:-}; shift || true
+  case $sub in
+    create|new)
+      local title="" due="" desc="" a=()
+      while [[ $# -gt 0 ]]; do case $1 in --due) due=$2; shift 2;; --description|-d) desc=$2; shift 2;; --title) title=$2; shift 2;; *) title=$1; shift;; esac; done
+      [[ -n $title ]] || die "milestone create <title> [--due YYYY-MM-DD] [--description text]"
+      a=(-X POST "repos/$REPO/milestones" -f "title=$title"); [[ -n $desc ]] && a+=(-f "description=$desc"); [[ -n $due ]] && a+=(-f "due_on=${due}T23:59:59Z")
+      gh api "${a[@]}" --jq '"milestone #\(.number) \(.title) \(.html_url)"' ;;
+    list|ls)
+      gh api "repos/$REPO/milestones?state=${1:-all}&per_page=100" --paginate \
+        --jq '.[]|"#\(.number)\t\(.state)\t\(.closed_issues)/\(.open_issues+.closed_issues) done\tdue \(.due_on // "-" | .[0:10])\t\(.title)"' ;;
+    view|show)
+      [[ $# -ge 1 ]] || die "milestone view <title|number>"
+      local n t; n=$(milestone_number "$1"); t=$(gh api "repos/$REPO/milestones/$n" --jq .title)
+      gh api "repos/$REPO/milestones/$n" --jq '"#\(.number) \(.title) [\(.state)] due \(.due_on // "-")\n\(.description // "")\nprogress: \(.closed_issues)/\(.open_issues+.closed_issues)"'
+      echo "issues:"
+      gh issue list -R "$REPO" --milestone "$t" --state all --limit 500 --json number,title,state,labels \
+        --jq '.[]|"  \(if .state=="OPEN" then "○" else "●" end) #\(.number) [\([.labels[].name|select(startswith("type:"))|sub("type:";"")]|join(","))] \(.title)"' ;;
+    edit|update)
+      [[ $# -ge 1 ]] || die "milestone edit <title|number> [--title] [--due] [--description] [--state open|closed]"
+      local n a; n=$(milestone_number "$1"); shift; a=(-X PATCH "repos/$REPO/milestones/$n")
+      while [[ $# -gt 0 ]]; do case $1 in
+        --title) a+=(-f "title=$2"); shift 2;; --due) a+=(-f "due_on=${2}T23:59:59Z"); shift 2;;
+        --description|-d) a+=(-f "description=$2"); shift 2;; --state) a+=(-f "state=$2"); shift 2;; *) die "milestone edit: unknown option $1";;
+      esac; done
+      gh api "${a[@]}" --jq '"updated milestone #\(.number) \(.title) [\(.state)]"' ;;
+    close)  local n; n=$(milestone_number "$1"); gh api -X PATCH "repos/$REPO/milestones/$n" -f state=closed --jq '"closed milestone #\(.number) \(.title)"' ;;
+    reopen) local n; n=$(milestone_number "$1"); gh api -X PATCH "repos/$REPO/milestones/$n" -f state=open --jq '"reopened milestone #\(.number) \(.title)"' ;;
+    delete|rm)
+      local n; n=$(milestone_number "$1"); [[ ${2:-} == --yes ]] || die "milestone delete is permanent; re-run with --yes"
+      gh api -X DELETE "repos/$REPO/milestones/$n" >/dev/null; log "deleted milestone #$n" ;;
+    add|assign)
+      [[ $# -ge 2 ]] || die "milestone add <title|number> <issue>..."
+      local t; t=$(milestone_title "$1"); shift
+      local i; for i in "$@"; do parse_ref "$i"; gh issue edit "$RN" -R "$RR" --milestone "$t" >/dev/null; log "#$RN → milestone '$t'"; done ;;
+    remove)
+      local i; shift; for i in "$@"; do parse_ref "$i"; gh issue edit "$RN" -R "$RR" --remove-milestone >/dev/null; log "#$RN milestone removed"; done ;;
+    *) die "milestone: unknown subcommand '$sub' (create|list|view|edit|close|reopen|delete|add|remove)";;
+  esac
+}
+
+# ─────────────────────────── projects ────────────────────────────
+cmd_project() {
+  local sub=${1:-}; shift || true
+  case $sub in
+    create|new)
+      local title=${1:-}; [[ -n $title ]] || die "project create <title>"
+      local n; n=$(gh project create --owner "$PROJECT_OWNER" --title "$title" --format json --jq .number)
+      log "created project #$n"
+      [[ -n $REPO ]] && gh project link "$n" --owner "$PROJECT_OWNER" --repo "$REPO" >/dev/null 2>&1 && log "linked project #$n to $REPO"
+      echo "$n" ;;
+    list|ls)   gh project list --owner "$PROJECT_OWNER" --format json --jq '.projects[]|"#\(.number)\t\(if .closed then "closed" else "open" end)\t\(.items.totalCount) items\t\(.title)\t\(.url)"' ;;
+    view|show) gh project view "${1:-$PROJECT_NUMBER}" --owner "$PROJECT_OWNER" ;;
+    edit|update)
+      local n=$PROJECT_NUMBER a=(); [[ ${1:-} =~ ^[0-9]+$ ]] && { n=$1; shift; }
+      while [[ $# -gt 0 ]]; do case $1 in
+        --title) a+=(--title "$2"); shift 2;; --description|-d) a+=(--description "$2"); shift 2;;
+        --readme) a+=(--readme "$2"); shift 2;; --visibility) a+=(--visibility "$2"); shift 2;; *) die "project edit: unknown option $1";;
+      esac; done
+      gh project edit "$n" --owner "$PROJECT_OWNER" "${a[@]}" >/dev/null; log "updated project #$n" ;;
+    close)  gh project close "${1:-$PROJECT_NUMBER}" --owner "$PROJECT_OWNER" >/dev/null; log "closed project" ;;
+    reopen) gh project close "${1:-$PROJECT_NUMBER}" --owner "$PROJECT_OWNER" --undo >/dev/null; log "reopened project" ;;
+    delete|rm)
+      [[ $# -ge 1 ]] || die "project delete <number> --yes"; [[ ${2:-} == --yes ]] || die "project delete is permanent; re-run with --yes"
+      gh project delete "$1" --owner "$PROJECT_OWNER" >/dev/null; log "deleted project #$1" ;;
+    link)   require_repo; gh project link "${1:-$PROJECT_NUMBER}" --owner "$PROJECT_OWNER" --repo "$REPO" >/dev/null; log "linked project to $REPO" ;;
+    unlink) require_repo; gh project unlink "${1:-$PROJECT_NUMBER}" --owner "$PROJECT_OWNER" --repo "$REPO" >/dev/null; log "unlinked project from $REPO" ;;
+    fields) ensure_proj; jq -r '.[]|"\(.name)\t\(.dataType)\t\(if .options then ([.options[].name]|join(" | ")) else "" end)"' <<<"$FIELDS_JSON" ;;
+    field-create)
+      ensure_proj; local name=${1:-} type=${2:-TEXT} opts=${3:-}; [[ -n $name ]] || die "project field-create <name> <TEXT|NUMBER|DATE|SINGLE_SELECT> [\"opt1,opt2\"]"
+      local a=(--owner "$PROJECT_OWNER" --name "$name" --data-type "$type"); [[ -n $opts ]] && a+=(--single-select-options "$opts")
+      gh project field-create "$PROJECT_NUMBER" "${a[@]}" >/dev/null; log "created field '$name'" ;;
+    field-delete)
+      ensure_proj; local f; f=$(field_json "${1:-}"); [[ -n $f ]] || die "no field '${1:-}'"
+      gh project field-delete --id "$(jq -r .id <<<"$f")" >/dev/null; log "deleted field '$1'" ;;
+    add)    require_repo; local r; for r in "$@"; do local u=$r; [[ $r == https://* ]] || u=$(issue_url "$r"); track "$u" >/dev/null; log "added $r to project"; done ;;
+    set)
+      require_repo; [[ $# -ge 1 ]] || die "project set <ref> [--status S] [--field Name=Value]..."
+      local ref=$1; shift; local u=$ref; [[ $ref == https://* ]] || u=$(issue_url "$ref")
+      local item; item=$(item_add "$u")
+      while [[ $# -gt 0 ]]; do case $1 in
+        --status|-s) set_status "$item" "$2"; shift 2;;
+        --field|-f) set_field "$item" "${2%%=*}" "${2#*=}"; shift 2;; *) die "project set: unknown option $1";;
+      esac; done; log "updated board item for $ref" ;;
+    items)
+      ensure_proj
+      gh project item-list "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --limit 500 --format json \
+        --jq '.items[]|"\(.status // "-")\t\(.content.type // "")\t\(if .content.number then "#\(.content.number)" else "draft" end)\t\(.type // "")\t\(.title)"' ;;
+    remove|item-delete)
+      require_repo; ensure_proj; local r; for r in "$@"; do local u=$r; [[ $r == https://* ]] || u=$(issue_url "$r")
+        local item; item=$(item_add "$u"); gh project item-delete "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --id "$item" >/dev/null; log "removed $r from project"; done ;;
+    archive)
+      require_repo; ensure_proj; local r; for r in "$@"; do local u=$r; [[ $r == https://* ]] || u=$(issue_url "$r")
+        local item; item=$(item_add "$u"); gh project item-archive "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --id "$item" >/dev/null; log "archived $r on project"; done ;;
+    draft)
+      ensure_proj; local title=${1:-} body=${2:-}; [[ -n $title ]] || die "project draft <title> [body]"
+      gh project item-create "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --title "$title" --body "$body" --format json --jq '.id' ;;
+    *) die "project: unknown subcommand '$sub' (create|list|view|edit|close|reopen|delete|link|unlink|fields|field-create|field-delete|add|set|items|remove|archive|draft)";;
+  esac
+}
+
+# ─────────────────────────── pull requests ───────────────────────
+PR_Q='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+  number title state url isDraft milestone{title} closingIssuesReferences(first:50){nodes{number url state milestone{title}}}}}}'
+pr_graph() { parse_ref "$1"; gh api graphql -f query="$PR_Q" -F o="${RR%%/*}" -F r="${RR##*/}" -F n="$RN" --jq '.data.repository.pullRequest'; }
+
+cmd_pr_create() {
+  local issues="" title="" body="" head="" base=$BASE draft=0 agent=$AGENT
+  while [[ $# -gt 0 ]]; do case $1 in
+    --issues|-i) issues=$2; shift 2;; --title) title=$2; shift 2;; --body|-b) body=$2; shift 2;;
+    --head|-H) head=$2; shift 2;; --base|-B) base=$2; shift 2;; --draft|-d) draft=1; shift;; --agent) agent=$2; shift 2;;
+    *) die "pr create: unknown option $1";;
+  esac; done
+  [[ -n $issues ]] || die "pr create --issues 12,13 is required (every PR must close tracked issues)"
+  local list=() i milestone="" parents=() g
+  IFS=',' read -ra list <<<"$issues"
+  for i in "${list[@]}"; do
+    g=$(issue_graph "$i"); [[ $g != null ]] || die "issue $i not found"
+    [[ -z $milestone ]] && milestone=$(jq -r '.milestone.title // empty' <<<"$g")
+    local p; p=$(jq -r '.parent.number // empty' <<<"$g"); [[ -n $p ]] && parents+=("$p")
+    [[ -z $title ]] && title=$(jq -r .title <<<"$g")
+  done
+  local closes="" n; for i in "${list[@]}"; do parse_ref "$i"; if [[ $RR == "$REPO" ]]; then closes+="Closes #$RN"$'\n'; else closes+="Closes $RR#$RN"$'\n'; fi; done
+  local partof=""; if [[ ${#parents[@]} -gt 0 ]]; then
+    for n in $(printf '%s\n' "${parents[@]}" | sort -un); do partof+="Part of #$n"$'\n'; done; fi
+  local full; full=$(printf '%s\n\n## Linked issues\n%s%s\n---\n%s\n_Opened by agent `%s` via ghtrack._\n' "$body" "$closes" "$partof" "$(marker pr)" "$agent")
+  ensure_agent_label "$agent"
+  local a=(-R "$REPO" --title "$title" --body "$full" --label "$(agent_label "$agent")")
+  [[ -n $head ]] && a+=(--head "$head"); [[ -n $base ]] && a+=(--base "$base")
+  [[ -n $milestone ]] && a+=(--milestone "$milestone"); [[ $draft == 1 ]] && a+=(--draft)
+  [[ -n $ASSIGNEE ]] && a+=(--assignee "$ASSIGNEE")
+  local url; url=$(gh pr create "${a[@]}" | tail -1)
+  log "opened PR $url"
+  local st=$ST_REVIEW; [[ $draft == 1 ]] && st=$ST_PROGRESS
+  track "$url" "$st" "" "$agent" >/dev/null
+  for i in "${list[@]}"; do
+    track "$(issue_url "$i")" "$st" >/dev/null
+    parse_ref "$i"; gh issue comment "$RN" -R "$RR" --body "$(marker pr-opened) 🔗 PR $url opened by agent \`$agent\` — this issue closes when it merges." >/dev/null
+  done
+  echo "$url"
+}
+
+cmd_pr_merge() {
+  local ref=$1; shift; local method=--squash del=--delete-branch
+  while [[ $# -gt 0 ]]; do case $1 in --merge) method=--merge; shift;; --rebase) method=--rebase; shift;; --squash) shift;; --keep-branch) del=""; shift;; *) die "pr merge: unknown option $1";; esac; done
+  parse_ref "$ref"; local a=("$RN" -R "$RR" "$method"); [[ -n $del ]] && a+=("$del")
+  gh pr merge "${a[@]}"
+  local g; g=$(pr_graph "$ref"); track "$(jq -r .url <<<"$g")" "$ST_DONE" >/dev/null
+  local u; for u in $(jq -r '.closingIssuesReferences.nodes[].url' <<<"$g"); do
+    # GitHub closes the issues when merging into the default branch; make sure the board + parents follow.
+    local s; s=$(issue_graph "$u" | jq -r .state)
+    if [[ $s == OPEN ]]; then parse_ref "$u"; gh issue close "$RN" -R "$RR" --reason completed >/dev/null; fi
+    track "$u" "$ST_DONE" >/dev/null; rollup_parent "$u"
+  done
+  log "merged $ref and closed its linked issues"
+}
+
+cmd_pr() {
+  require_repo; local sub=${1:-}; shift || true
+  case $sub in
+    create|new) cmd_pr_create "$@";;
+    view|show)  parse_ref "$1"; gh pr view "$RN" -R "$RR"; echo; echo "closes:"; pr_graph "$1" | jq -r '.closingIssuesReferences.nodes[]|"  #\(.number) \(.state)"';;
+    list|ls)    gh pr list -R "$REPO" "$@";;
+    edit)       parse_ref "$1"; shift; gh pr edit "$RN" -R "$RR" "$@" >/dev/null; log "updated PR #$RN";;
+    ready)      parse_ref "$1"; gh pr ready "$RN" -R "$RR" >/dev/null; track "https://github.com/$RR/pull/$RN" "$ST_REVIEW" >/dev/null
+                local u; for u in $(pr_graph "$1" | jq -r '.closingIssuesReferences.nodes[].url'); do track "$u" "$ST_REVIEW" >/dev/null; done; log "PR #$RN ready for review";;
+    comment)    parse_ref "$1"; gh pr comment "$RN" -R "$RR" --body "$2" >/dev/null; log "commented on PR #$RN";;
+    review)     parse_ref "$1"; shift; gh pr review "$RN" -R "$RR" "$@";;
+    merge)      cmd_pr_merge "$@";;
+    close)      parse_ref "$1"; gh pr close "$RN" -R "$RR" ${2:+--comment "$2"} >/dev/null
+                local u; for u in $(pr_graph "$1" | jq -r '.closingIssuesReferences.nodes[]|select(.state=="OPEN")|.url'); do track "$u" "$ST_PROGRESS" >/dev/null; done; log "closed PR #$RN (linked issues moved back to $ST_PROGRESS)";;
+    reopen)     parse_ref "$1"; gh pr reopen "$RN" -R "$RR" >/dev/null; log "reopened PR #$RN";;
+    checks)     parse_ref "$1"; gh pr checks "$RN" -R "$RR";;
+    *) die "pr: unknown subcommand '$sub' (create|view|list|edit|ready|comment|review|merge|close|reopen|checks)";;
+  esac
+}
+
+# ───────────────────────────── wiki ──────────────────────────────
+wiki_dir() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/ghtrack/wiki/${REPO//\//__}"; }
+wiki_git() { git -C "$(wiki_dir)" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+wiki_sync() {
+  local d; d=$(wiki_dir)
+  if [[ -d $d/.git ]]; then wiki_git pull -q --rebase >/dev/null 2>&1 || true; return; fi
+  mkdir -p "$(dirname "$d")"
+  if ! git -c credential.helper= -c 'credential.helper=!gh auth git-credential' clone -q "https://github.com/$REPO.wiki.git" "$d" 2>/dev/null; then
+    die "cannot clone the wiki of $REPO. Enable Wikis (Settings → Features) and create the first page once in the web UI: https://github.com/$REPO/wiki"
+  fi
+}
+wiki_file() { local p=${1// /-}; p=${p%.md}; echo "$p.md"; }
+cmd_wiki() {
+  require_repo; local sub=${1:-}; shift || true
+  case $sub in
+    list|ls)  wiki_sync; (cd "$(wiki_dir)" && find . -name '*.md' -not -path './.git/*' | sed 's#^\./##; s#\.md$##' | sort) ;;
+    read|view|cat) [[ $# -ge 1 ]] || die "wiki read <Page>"; wiki_sync; local f; f="$(wiki_dir)/$(wiki_file "$1")"; [[ -f $f ]] || die "no wiki page '$1'"; cat "$f" ;;
+    write|create|update|append)
+      [[ $# -ge 1 ]] || die "wiki $sub <Page> [--body text | --file path | stdin] [--issue N] [--message msg]"
+      local page=$1; shift; local body="" file="" msg="" issue="" have=0
+      while [[ $# -gt 0 ]]; do case $1 in
+        --body|-b) body=$2; have=1; shift 2;; --file|-f) file=$2; have=1; shift 2;;
+        --message|-m) msg=$2; shift 2;; --issue|-i) issue=$2; shift 2;; *) die "wiki: unknown option $1";;
+      esac; done
+      [[ -n $file ]] && body=$(cat "$file")
+      [[ $have == 0 ]] && body=$(cat)
+      wiki_sync; local fn; fn=$(wiki_file "$page"); local path; path="$(wiki_dir)/$fn"
+      if [[ -n $issue ]]; then parse_ref "$issue"; body+=$'\n\n'"_Related: [$RR#$RN](https://github.com/$RR/issues/$RN)_"; fi
+      if [[ $sub == append && -f $path ]]; then printf '\n%s\n' "$body" >>"$path"; else printf '%s\n' "$body" >"$path"; fi
+      wiki_git add "$fn"
+      if wiki_git diff --cached --quiet; then log "wiki page '$page' unchanged"; return 0; fi
+      wiki_git -c user.name="${GIT_AUTHOR_NAME:-ghtrack-$AGENT}" -c user.email="${GIT_AUTHOR_EMAIL:-ghtrack@users.noreply.github.com}" commit -q -m "${msg:-$sub $page (agent $AGENT)}"
+      wiki_git push -q; local url="https://github.com/$REPO/wiki/${fn%.md}"
+      log "wiki page saved: $url"
+      if [[ -n $issue ]]; then parse_ref "$issue"; gh issue comment "$RN" -R "$RR" --body "$(marker wiki) 📄 Wiki page updated: [$page]($url)" >/dev/null; fi
+      echo "$url" ;;
+    delete|rm)
+      [[ $# -ge 1 ]] || die "wiki delete <Page> --yes"; [[ ${2:-} == --yes ]] || die "wiki delete removes the page; re-run with --yes"
+      wiki_sync; local fn; fn=$(wiki_file "$1"); [[ -f "$(wiki_dir)/$fn" ]] || die "no wiki page '$1'"
+      wiki_git rm -q "$fn"; wiki_git -c user.name="ghtrack-$AGENT" -c user.email="ghtrack@users.noreply.github.com" commit -q -m "delete $1 (agent $AGENT)"; wiki_git push -q; log "deleted wiki page '$1'" ;;
+    url) echo "https://github.com/$REPO/wiki" ;;
+    *) die "wiki: unknown subcommand '$sub' (list|read|write|append|delete|url)";;
+  esac
+}
+
+# ─────────────────────────── agent flow ──────────────────────────
+cmd_agent() {
+  require_repo; local sub=${1:-}; shift || true
+  local ref=${1:-}; [[ -n $ref || $sub == whoami ]] || die "agent $sub <issue> ..."
+  [[ -n $ref ]] && shift
+  case $sub in
+    start)
+      local branch=0 note=""
+      while [[ $# -gt 0 ]]; do case $1 in --branch) branch=1; shift;; --note|-n) note=$2; shift 2;; *) die "agent start: unknown option $1";; esac; done
+      parse_ref "$ref"; local r=$RR n=$RN
+      ensure_agent_label "$AGENT" "$r"
+      local a=(-R "$r" --add-label "$(agent_label)"); [[ -n $ASSIGNEE ]] && a+=(--add-assignee "$ASSIGNEE")
+      gh issue edit "$n" "${a[@]}" >/dev/null
+      track "https://github.com/$r/issues/$n" "$ST_PROGRESS" "" "$AGENT" >/dev/null
+      local g; g=$(issue_graph "$ref")
+      local bname=""
+      if [[ $branch == 1 ]]; then
+        bname="agent/$AGENT/$n-$(slug "$(jq -r .title <<<"$g")")"
+        local da=("$n" -R "$r" --name "$bname"); [[ -n $BASE ]] && da+=(--base "$BASE")
+        if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then da+=(--checkout); fi
+        gh issue develop "${da[@]}" >/dev/null && log "created linked branch $bname"
+      fi
+      gh issue comment "$n" -R "$r" --body "$(marker start) 🤖 Agent \`$AGENT\` started work${bname:+ on branch \`$bname\`}.${note:+ $note}" >/dev/null
+      # move parent task along
+      local p; p=$(jq -r '.parent.url // empty' <<<"$g")
+      if [[ -n $p ]]; then track "$p" "$ST_PROGRESS" "" "$AGENT" >/dev/null; log "parent $(jq -r '.parent.number' <<<"$g") → $ST_PROGRESS"; fi
+      log "agent $AGENT is working on $r#$n"; [[ -n $bname ]] && echo "$bname" || true ;;
+    log|progress|note)
+      [[ $# -ge 1 ]] || die "agent log <issue> <message>"
+      parse_ref "$ref"; gh issue comment "$RN" -R "$RR" --body "$(marker log) 🤖 \`$AGENT\`: $*" >/dev/null; log "logged progress on $RR#$RN" ;;
+    block|blocked)
+      parse_ref "$ref"; local r=$RR n=$RN; ensure_type_labels "$r"
+      gh issue edit "$n" -R "$r" --add-label status:blocked >/dev/null
+      track "https://github.com/$r/issues/$n" "$ST_BLOCKED" >/dev/null
+      gh issue comment "$n" -R "$r" --body "$(marker block) ⛔ Agent \`$AGENT\` is blocked: ${*:-no reason given}" >/dev/null; log "$r#$n marked blocked" ;;
+    unblock)
+      parse_ref "$ref"; local r=$RR n=$RN
+      gh issue edit "$n" -R "$r" --remove-label status:blocked >/dev/null 2>&1 || true
+      track "https://github.com/$r/issues/$n" "$ST_PROGRESS" >/dev/null
+      gh issue comment "$n" -R "$r" --body "$(marker unblock) ✅ Agent \`$AGENT\` unblocked.${*:+ $*}" >/dev/null; log "$r#$n unblocked" ;;
+    handoff)
+      [[ $# -ge 1 ]] || die "agent handoff <issue> <new-agent> [note]"
+      local to=$1; shift; parse_ref "$ref"; local r=$RR n=$RN
+      ensure_agent_label "$to" "$r"
+      gh issue edit "$n" -R "$r" --remove-label "$(agent_label)" --add-label "$(agent_label "$to")" >/dev/null
+      track "https://github.com/$r/issues/$n" "" "" "$to" >/dev/null
+      gh issue comment "$n" -R "$r" --body "$(marker handoff) 🔁 Handed off from \`$AGENT\` to \`$to\`.${*:+ $*}" >/dev/null; log "handed $r#$n to $to" ;;
+    finish|done)
+      local close=0 summary=""
+      while [[ $# -gt 0 ]]; do case $1 in --close) close=1; shift;; --summary|-m) summary=$2; shift 2;; *) summary=$1; shift;; esac; done
+      parse_ref "$ref"; local r=$RR n=$RN
+      gh issue edit "$n" -R "$r" --remove-label status:blocked >/dev/null 2>&1 || true
+      local g; g=$(issue_graph "$ref"); local open_prs; open_prs=$(jq '[.closedByPullRequestsReferences.nodes[]|select(.state=="OPEN")]|length' <<<"$g")
+      gh issue comment "$n" -R "$r" --body "$(marker finish) ✅ Agent \`$AGENT\` finished.${summary:+ $summary}" >/dev/null
+      if [[ $close == 1 ]]; then
+        gh issue close "$n" -R "$r" --reason completed >/dev/null; track "https://github.com/$r/issues/$n" "$ST_DONE" >/dev/null; rollup_parent "$ref"; log "$r#$n closed"
+      elif [[ $open_prs -gt 0 ]]; then track "https://github.com/$r/issues/$n" "$ST_REVIEW" >/dev/null; log "$r#$n → $ST_REVIEW (open PR will close it)"
+      else track "https://github.com/$r/issues/$n" "$ST_REVIEW" >/dev/null; warn "$r#$n has no PR; use --close if the work needs no PR"; fi ;;
+    history|trail)
+      parse_ref "$ref"; gh api "repos/$RR/issues/$RN/comments" --paginate \
+        --jq '.[]|select(.body|test("<!-- ghtrack:"))|"\(.created_at[0:16]) \(.body|capture("agent=(?<a>[^ ]+) event=(?<e>[^ ]+)")|"\(.a) \(.e)")  \(.body|sub("<!--.*?-->\\s*";"")|split("\n")[0])"' ;;
+    whoami) echo "agent=$AGENT repo=$REPO project=${PROJECT_OWNER}/${PROJECT_NUMBER:-none} assignee=${ASSIGNEE:-none}" ;;
+    *) die "agent: unknown subcommand '$sub' (start|log|block|unblock|handoff|finish|history|whoami)";;
+  esac
+}
+
+# ───────────────────────────── plan ──────────────────────────────
+# ghtrack plan plan.json  — create a milestone + task + stories in one go, fully linked.
+# {"milestone":{"title":"v0.1","due":"2026-12-31"},
+#  "tasks":[{"title":"Auth","body":"...","stories":[{"title":"Login","body":"As a user ..."}]}]}
+cmd_plan() {
+  require_repo; local f=${1:-}; [[ -n $f ]] || die "plan <file.json|->"; local j; j=$( [[ $f == - ]] && cat || cat "$f")
+  jq -e . >/dev/null <<<"$j" || die "plan: invalid JSON"
+  local mt; mt=$(jq -r '.milestone.title // empty' <<<"$j")
+  if [[ -n $mt ]]; then
+    if milestones_json | jq -e --arg t "$mt" 'select(.title==$t)' >/dev/null 2>&1 && [[ -n $(milestones_json | jq -r --arg t "$mt" 'select(.title==$t)|.number') ]]; then log "milestone '$mt' exists"
+    else local ma=(create "$mt"); [[ -n $(jq -r '.milestone.due // empty' <<<"$j") ]] && ma+=(--due "$(jq -r .milestone.due <<<"$j")")
+      [[ -n $(jq -r '.milestone.description // empty' <<<"$j") ]] && ma+=(--description "$(jq -r .milestone.description <<<"$j")"); cmd_milestone "${ma[@]}" >&2; fi
+  fi
+  local nt i; nt=$(jq '.tasks|length' <<<"$j")
+  for ((i=0;i<nt;i++)); do
+    local t; t=$(jq -c ".tasks[$i]" <<<"$j")
+    local ta=(--type task --title "$(jq -r .title <<<"$t")"); [[ -n $(jq -r '.body // empty' <<<"$t") ]] && ta+=(--body "$(jq -r .body <<<"$t")")
+    [[ -n $mt ]] && ta+=(--milestone "$mt")
+    local turl; turl=$(cmd_issue_create "${ta[@]}"); local tn=${turl##*/}; echo "task #$tn $(jq -r .title <<<"$t")"
+    local ns k; ns=$(jq '(.stories//[])|length' <<<"$t")
+    for ((k=0;k<ns;k++)); do
+      local s; s=$(jq -c ".stories[$k]" <<<"$t")
+      local sa=(--type story --title "$(jq -r .title <<<"$s")" --parent "$tn"); [[ -n $(jq -r '.body // empty' <<<"$s") ]] && sa+=(--body "$(jq -r .body <<<"$s")")
+      local sm; sm=$(jq -r '.milestone // empty' <<<"$s"); [[ -n ${sm:-$mt} ]] && sa+=(--milestone "${sm:-$mt}")
+      local surl; surl=$(cmd_issue_create "${sa[@]}"); echo "  story #${surl##*/} $(jq -r .title <<<"$s")"
+    done
+  done
+}
+
+# ───────────────────────────── sync ──────────────────────────────
+# Repairs links: everything typed is on the board with the right Type/Status,
+# stories inherit their task's milestone, closed items are Done, finished tasks roll up,
+# open PRs are on the board and carry their issues' milestone.
+cmd_sync() {
+  require_repo; local dry=0; [[ ${1:-} == --dry-run ]] && dry=1
+  ensure_proj; local fixed=0
+  local issues; issues=$(gh issue list -R "$REPO" --state all --limit 1000 --json number,state,labels,url,milestone \
+    --jq '[.[]|select(any(.labels[].name; startswith("type:")))]')
+  local row
+  while read -r row; do
+    [[ -z $row ]] && continue
+    local n url state ty; n=$(jq -r .number <<<"$row"); url=$(jq -r .url <<<"$row"); state=$(jq -r .state <<<"$row")
+    ty=$(jq -r '[.labels[].name|select(startswith("type:"))|sub("type:";"")]|first' <<<"$row")
+    local st=""; [[ $state == CLOSED ]] && st=$ST_DONE
+    if [[ $dry == 0 ]]; then track "$url" "$st" "$ty" >/dev/null; fi
+    if [[ $ty == task ]]; then
+      local g; g=$(issue_graph "$n"); local pm; pm=$(jq -r '.milestone.title // empty' <<<"$g")
+      if [[ -n $pm && $INHERIT_MILESTONE == 1 ]]; then
+        local c; for c in $(jq -r '.subIssues.nodes[]|select(.milestone==null)|.number' <<<"$g"); do
+          log "story #$c has no milestone → '$pm'"; fixed=$((fixed+1)); [[ $dry == 0 ]] && gh issue edit "$c" -R "$REPO" --milestone "$pm" >/dev/null
+        done
+      fi
+      if [[ $(jq -r .state <<<"$g") == OPEN && $(jq -r .subIssuesSummary.total <<<"$g") -gt 0 && $(jq -r .subIssuesSummary.total <<<"$g") == "$(jq -r .subIssuesSummary.completed <<<"$g")" && $AUTOCLOSE_PARENT == 1 ]]; then
+        log "task #$n: all sub-issues done → closing"; fixed=$((fixed+1))
+        [[ $dry == 0 ]] && { gh issue close "$n" -R "$REPO" --reason completed --comment "$(marker rollup) All sub-issues closed — closed by ghtrack sync." >/dev/null; track "$url" "$ST_DONE" >/dev/null; }
+      fi
+    fi
+    if [[ $ty == story ]]; then
+      local g2; g2=$(issue_graph "$n"); [[ $(jq -r '.parent // empty' <<<"$g2") == "" ]] && warn "story #$n has no parent task (ghtrack link --parent <task> $n)"
+    fi
+  done < <(jq -c '.[]' <<<"$issues")
+  local pr
+  while read -r pr; do
+    [[ -z $pr ]] && continue
+    local pn; pn=$(jq -r .number <<<"$pr"); local g; g=$(pr_graph "$pn")
+    local refs; refs=$(jq '.closingIssuesReferences.nodes|length' <<<"$g")
+    [[ $refs == 0 ]] && warn "PR #$pn closes no issue — add 'Closes #N' to its body"
+    local st=$ST_REVIEW; [[ $(jq -r .isDraft <<<"$g") == true ]] && st=$ST_PROGRESS
+    [[ $dry == 0 ]] && track "$(jq -r .url <<<"$g")" "$st" >/dev/null
+    local im; im=$(jq -r '[.closingIssuesReferences.nodes[].milestone.title|select(.!=null)]|first // empty' <<<"$g")
+    if [[ -n $im && $(jq -r '.milestone.title // empty' <<<"$g") == "" ]]; then
+      log "PR #$pn → milestone '$im'"; fixed=$((fixed+1)); [[ $dry == 0 ]] && gh pr edit "$pn" -R "$REPO" --milestone "$im" >/dev/null
+    fi
+    local u; for u in $(jq -r '.closingIssuesReferences.nodes[]|select(.state=="OPEN")|.url' <<<"$g"); do [[ $dry == 0 ]] && track "$u" "$st" >/dev/null; done
+  done < <(gh pr list -R "$REPO" --state open --limit 200 --json number --jq '.[]|tojson')
+  log "sync complete ($fixed link fixes$([[ $dry == 1 ]] && echo ', dry run'))"
+}
+
+# ──────────────────────────── init/doctor ────────────────────────
+cmd_init() {
+  require_repo; local title=""
+  while [[ $# -gt 0 ]]; do case $1 in --project) PROJECT_NUMBER=$2; shift 2;; --owner) PROJECT_OWNER=$2; shift 2;; --create-project) title=$2; shift 2;; --agent) AGENT=$2; shift 2;; *) die "init: unknown option $1";; esac; done
+  ensure_type_labels; ensure_agent_label; log "labels ready (type:task, type:story, type:bug, status:blocked, $(agent_label))"
+  if [[ -z $PROJECT_NUMBER && -n $title ]]; then PROJECT_NUMBER=$(cmd_project create "$title"); fi
+  if [[ -n $PROJECT_NUMBER ]]; then
+    ensure_proj
+    gh project link "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --repo "$REPO" >/dev/null 2>&1 && log "project #$PROJECT_NUMBER linked to $REPO" || true
+    [[ -n $(field_json Type) ]]  || { gh project field-create "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --name Type --data-type SINGLE_SELECT --single-select-options "Task,Story,Bug" >/dev/null; log "created field Type"; }
+    [[ -n $(field_json Agent) ]] || { gh project field-create "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --name Agent --data-type TEXT >/dev/null; log "created field Agent"; }
+    refresh_fields
+    local s missing=(); for s in "$ST_TODO" "$ST_PROGRESS" "$ST_REVIEW" "$ST_BLOCKED" "$ST_DONE"; do field_has_option Status "$s" || missing+=("$s"); done
+    [[ ${#missing[@]} -gt 0 ]] && warn "board Status lacks: $(join_by , "${missing[@]}") — add them in the project UI (Settings → Status) for full tracking; ghtrack falls back meanwhile"
+  else warn "no project given: use --project <number> or --create-project <title>"; fi
+  local cf=${CONFIG_FILE:-$PWD/.ghtrack}
+  if [[ ! -f $cf ]]; then
+    printf 'GHTRACK_REPO=%s\nGHTRACK_PROJECT_OWNER=%s\nGHTRACK_PROJECT_NUMBER=%s\nGHTRACK_AGENT=%s\n' "$REPO" "$PROJECT_OWNER" "$PROJECT_NUMBER" "$AGENT" >"$cf"
+    log "wrote $cf"
+  fi
+  cmd_doctor
+}
+cmd_doctor() {
+  local ok=1
+  echo "ghtrack $VERSION"
+  if gh auth status >/dev/null 2>&1; then echo "✓ gh authenticated as $(gh api user --jq .login 2>/dev/null || echo '?')"; else echo "✗ gh is not authenticated (gh auth login, or set GH_TOKEN)"; ok=0; fi
+  local scopes; scopes=$(gh api -i user 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="x-oauth-scopes"{print $2}')
+  [[ -n $scopes ]] && echo "  token scopes: $scopes"
+  if [[ -n $scopes && $scopes != *project* ]]; then echo "✗ token lacks the 'project' scope (gh auth refresh -s project)"; ok=0; fi
+  if [[ -n $REPO ]] && gh api "repos/$REPO" >/dev/null 2>&1; then
+    echo "✓ repo $REPO"
+    [[ $(gh api "repos/$REPO" --jq .has_wiki) == true ]] && echo "✓ wiki enabled" || echo "• wiki disabled (only needed for wiki commands)"
+  else echo "✗ repo '${REPO:-unset}' not reachable"; ok=0; fi
+  if have_project; then
+    if PROJ_ID=$(gh project view "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --format json --jq .id 2>/dev/null) && [[ -n $PROJ_ID ]]; then
+      refresh_fields; echo "✓ project $PROJECT_OWNER/$PROJECT_NUMBER"
+      echo "  Status options: $(jq -r '(map(select(.name=="Status"))|first|.options // [])|map(.name)|join(", ")' <<<"$FIELDS_JSON")"
+      [[ -n $(field_json Type) ]] && echo "✓ field Type" || echo "• field Type missing (ghtrack init)"
+      [[ -n $(field_json Agent) ]] && echo "✓ field Agent" || echo "• field Agent missing (ghtrack init)"
+    else echo "✗ project $PROJECT_OWNER/$PROJECT_NUMBER not reachable"; ok=0; fi
+  else echo "• no project configured"; fi
+  echo "  agent: $AGENT  config: ${CONFIG_FILE:-none}"
+  [[ $ok == 1 ]]
+}
+
+usage() {
+cat <<EOF
+ghtrack $VERSION — keep GitHub issues, sub-issues, milestones, Projects v2, PRs, wiki and AI agents linked.
+
+Setup     ghtrack init --project <n> [--owner <login>] [--agent <name>] | --create-project "<title>"
+          ghtrack doctor
+Plan      ghtrack plan plan.json            milestone + tasks + stories, fully linked
+Issues    ghtrack issue create --type task|story|bug --title T [--parent N] [--milestone M] [--status S] [--agent A]
+          ghtrack issue list [--type story] [--milestone M] [--agent A] [--state all] [--json]
+          ghtrack issue view|edit|close|reopen|comment|delete <ref> ...
+Links     ghtrack link --parent <task> <story>... [--replace]   ghtrack unlink --parent <task> <story>...
+          ghtrack tree <ref> [--json]        task → stories, milestone, board status, PRs, agents
+Milestone ghtrack milestone create|list|view|edit|close|reopen|delete|add|remove ...
+Project   ghtrack project create|list|view|edit|close|reopen|delete|link|unlink|fields|field-create|field-delete
+          ghtrack project add|set|items|remove|archive|draft ...
+PRs       ghtrack pr create --issues 12,13 [--title T] [--body B] [--draft] [--base main] [--head branch]
+          ghtrack pr view|list|edit|ready|comment|review|merge|close|reopen|checks ...
+Wiki      ghtrack wiki list | read <Page> | write|append <Page> --body|--file [--issue N] | delete <Page> --yes
+Agent     ghtrack agent start <issue> [--branch] | log <issue> msg | block <issue> why | unblock <issue>
+          ghtrack agent handoff <issue> <agent> | finish <issue> [--close] [summary] | history <issue> | whoami
+Repair    ghtrack sync [--dry-run]
+
+Config (.ghtrack file or env): GHTRACK_REPO, GHTRACK_PROJECT_OWNER, GHTRACK_PROJECT_NUMBER, GHTRACK_AGENT,
+  GHTRACK_ASSIGNEE, GHTRACK_BASE, GHTRACK_STATUS_{TODO,IN_PROGRESS,IN_REVIEW,BLOCKED,DONE},
+  GHTRACK_AUTOCLOSE_PARENT=1, GHTRACK_INHERIT_MILESTONE=1
+EOF
+}
+
+main() {
+  need gh; need jq
+  local cmd=${1:-help}; shift || true
+  case $cmd in -h|--help|help) usage; return;; -v|--version|version) echo "$VERSION"; return;; esac
+  load_config
+  case $cmd in
+    init) cmd_init "$@";; doctor) cmd_doctor;;
+    issue|issues|i) cmd_issue "$@";;
+    task|story|bug) require_repo; if [[ ${1:-} == create ]]; then shift; cmd_issue_create --type "$cmd" "$@"; else cmd_issue "$@"; fi;;
+    link) cmd_link "$@";; unlink) cmd_unlink "$@";;
+    tree|status) [[ $# -ge 1 ]] || die "tree <ref>"; cmd_tree "$@";;
+    milestone|milestones|ms) cmd_milestone "$@";;
+    project|projects|p) cmd_project "$@";;
+    pr|prs) cmd_pr "$@";;
+    wiki) cmd_wiki "$@";;
+    agent|a) cmd_agent "$@";;
+    plan) cmd_plan "$@";;
+    sync) cmd_sync "$@";;
+    *) usage >&2; die "unknown command '$cmd'";;
+  esac
+}
+main "$@"

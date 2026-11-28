@@ -1,0 +1,14 @@
+# Wiki
+
+The wiki is a separate git repo (`<repo>.wiki.git`), cloned to `~/.cache/ghtrack/wiki/<owner>__<repo>`.
+**One-time:** enable Wikis in repo Settings → Features and create the first page in the web UI — GitHub can't initialise a wiki over git.
+
+```bash
+ghtrack wiki list
+ghtrack wiki read Home
+ghtrack wiki write "Architecture" --file docs/architecture.md --issue 12 [--message "…"]
+echo "## Decision" | ghtrack wiki append "Decisions"          # stdin works
+ghtrack wiki delete "Old page" --yes
+ghtrack wiki url
+```
+Page names map to files: spaces → `-`, `.md` added. `--issue N` appends a "Related" link on the page and comments the page URL on the issue, so docs stay linked to work.

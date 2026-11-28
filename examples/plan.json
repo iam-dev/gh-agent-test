@@ -1,0 +1,10 @@
+{
+  "milestone": { "title": "v0.1 – agent tracking demo", "due": "2026-12-31" },
+  "tasks": [
+    { "title": "Hello CLI",
+      "stories": [
+        { "title": "As a user I can run `hello` and see a greeting" },
+        { "title": "As a user I can pass --name to personalise the greeting" }
+      ] }
+  ]
+}
