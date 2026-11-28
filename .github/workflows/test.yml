@@ -1,0 +1,17 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: bash -n skills/github-tracker/scripts/ghtrack tests/run-mock.sh tests/run-live.sh
+      - name: ShellCheck
+        run: shellcheck -S warning skills/github-tracker/scripts/ghtrack
+      - name: Offline suite (mock gh, no network)
+        run: bash tests/run-mock.sh
