@@ -22,7 +22,7 @@ Built only on the official [GitHub CLI](https://cli.github.com) + `jq` — no se
 - Stories are native **sub-issues** of a task (a task can hold many stories) and **inherit the task's milestone**.
 - `agent start` adds `agent:<name>`, moves the story *and its task* to *In Progress*, creates a branch linked in the issue's Development panel.
 - `pr create --issues 14,15` writes `Closes #14/#15` + `Part of #<task>`, copies the milestone, moves issues to *In Review*, comments the PR on each issue.
-- `pr merge` closes the stories, sets *Done*, and **auto-closes the task when its last story closes**.
+- `pr merge` closes the stories, sets *Done*, and **auto-closes the task when its last story closes** (tasks only, and not while a PR for the task itself is open).
 - Every agent action leaves a machine-readable comment (`<!-- ghtrack:agent=… event=… -->`) → `ghtrack agent history <n>`.
 - `ghtrack sync` repairs anything changed by hand (missing board items, milestones, unlinked PRs, finished tasks).
 

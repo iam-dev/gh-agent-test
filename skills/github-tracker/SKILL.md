@@ -58,7 +58,7 @@ If `doctor` reports a missing `project` scope: `gh auth refresh -s project` (or 
 | Projects CRUD | `$GHT project create "Board"` · `edit --title …` · `close` · `delete <n> --yes` · `link` |
 | PR | `$GHT pr create --issues 14,15 --draft` · `ready 20` · `merge 20` · `close 20` · `view 20` |
 | Wiki | `$GHT wiki list` · `read Home` · `write "Architecture" --file docs/arch.md --issue 12` · `delete Old --yes` |
-| Repair links | `$GHT sync --dry-run` then `$GHT sync` |
+| Repair links | `$GHT sync --dry-run` then `$GHT sync` (reads every issue and open PR; exits non-zero if any item failed) |
 
 Issue refs accept `14`, `#14`, `owner/repo#14` or a full URL.
 Full details per area: [issues](references/issues.md) · [projects](references/projects.md) · [milestones](references/milestones.md) · [pull requests](references/pull-requests.md) · [wiki](references/wiki.md).

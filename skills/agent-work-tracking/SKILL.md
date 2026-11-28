@@ -46,7 +46,7 @@ The PR closes the stories, references the parent task, inherits the milestone, l
 - Merge only if the user allows it: `$GHT pr merge <pr>` → stories closed + *Done*, task auto-closes when its last story closes. Exit 3 means the merge is queued: re-run the same command after it merges.
 - Otherwise: `$GHT agent finish <story> "summary of what changed"` (status → *In Review*).
 - Work that needs no PR: `$GHT agent finish <story> --close "why"`.
-- Handing to another agent: `$GHT agent handoff <story> <other-agent> "context"`.
+- Handing to another agent: `$GHT agent handoff <story> <other-agent> "context"` (moves ownership from whoever holds it now).
 
 **6. Verify** — `$GHT tree <task>` shows stories, milestone, board status and PRs. Run `$GHT sync` if anything looks unlinked.
 
