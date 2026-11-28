@@ -10,9 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Bash syntax
-        run: bash -n skills/github-tracker/scripts/ghtrack tests/run-mock.sh tests/run-live.sh
+        run: bash -n skills/github-tracker/scripts/ghtrack tests/run-mock.sh tests/run-live.sh tests/run-live-guards.sh tests/live/gh
       - name: ShellCheck
-        run: shellcheck -S warning skills/github-tracker/scripts/ghtrack
+        run: shellcheck -S warning skills/github-tracker/scripts/ghtrack tests/run-live.sh tests/run-live-guards.sh tests/live/gh
+      - name: Live-suite guards refuse unsafe configurations (offline)
+        run: bash tests/run-live-guards.sh
       - name: Offline suite (mock gh, no network)
         run: bash tests/run-mock.sh
       - name: Offline suite again, with 2 items per API page (every --paginate call spans pages)
