@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# PATH shim used by tests/run-live.sh: records every gh call (so the suite can count mutations), then runs the real gh.
+printf 'gh %s\n' "$*" >>"${LIVE_LOG:?}"
+exec "${REAL_GH:?}" "$@"

@@ -14,8 +14,10 @@ ghtrack pr list [gh pr list flags]
 ghtrack pr edit 20 --add-reviewer someone
 ghtrack pr comment 20 "…" | review 20 --approve | checks 20
 ghtrack pr merge 20 [--merge|--rebase|--squash] [--keep-branch]   # closes issues, Done, task roll-up
-ghtrack pr close 20 ["reason"]  # issues back to In Progress
+ghtrack pr close 20 ["reason"]  # PR → Done; its issues back to In Progress (In Review if another open PR covers them)
+ghtrack pr reopen 20            # PR and its issues → In Review (In Progress if draft)
 ```
+A linked parent in another repository is written as `Part of owner/repo#N`.
 GitHub only auto-closes issues when the PR merges into the **default** branch; `pr merge` closes them regardless.
 `pr merge` only touches linked issues once GitHub reports the PR as `MERGED`. If the merge was only queued
 (merge queue, auto-merge) it exits **3** and leaves the issues open. Re-running it on a PR that has merged in the

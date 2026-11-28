@@ -1,0 +1,31 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: bash -n skills/github-tracker/scripts/ghtrack tests/run-mock.sh tests/run-live.sh tests/run-live-guards.sh tests/live/gh
+      - name: ShellCheck
+        run: shellcheck -S warning skills/github-tracker/scripts/ghtrack tests/run-live.sh tests/run-live-guards.sh tests/live/gh
+      - name: Live-suite guards refuse unsafe configurations (offline)
+        run: bash tests/run-live-guards.sh
+      - name: Offline suite (mock gh, no network)
+        run: bash tests/run-mock.sh
+      - name: Offline suite again, with 2 items per API page (every --paginate call spans pages)
+        run: MOCK_PAGE_SIZE=2 bash tests/run-mock.sh
+  graphql-schema:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate ghtrack's GraphQL queries against GitHub's public schema
+        working-directory: tests/graphql
+        run: npm ci --no-audit --no-fund && node validate.js ../../skills/github-tracker/scripts/ghtrack

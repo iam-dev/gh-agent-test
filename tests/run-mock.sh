@@ -220,4 +220,192 @@ check "exits non-zero" '[[ $r != 0 ]]'
 check "no temp files left behind" '[[ -z $(ls -A "$TMPDIR") ]]'
 unset TMPDIR
 
+# ───────────── v0.1.2 ─────────────
+# py 'python statements' — edit the mock state directly (S); add(S, key, title, labels, parent) injects an issue.
+cat >"$tmp/inj.py" <<'PY'
+def add(S, k, title, labels, parent=None):
+    n = int(k.split("#")[-1])
+    S["issues"][k] = {"number": n, "key": k, "title": title, "body": "", "state": "OPEN", "labels": labels,
+                      "milestone": None, "subs": [], "parent": parent, "assignees": []}
+    if parent is not None: S["issues"][str(parent)]["subs"].append(int(k) if "#" not in k else k)
+def local(S):
+    n = S["next"]; S["next"] += 1; return str(n)
+PY
+py() { python3 -c "import json,sys;sys.path.insert(0,'$tmp');from inj import *;S=json.load(open('$MOCK_STATE'));$1;json.dump(S,open('$MOCK_STATE','w'))"; }
+# mutations <log> → number of gh calls that change GitHub state
+mutations() { grep -cE '^gh (issue (create|edit|close|reopen|comment|delete|develop)|pr (create|edit|merge|close|reopen|ready|comment)|project (create|edit|close|delete|link|unlink|item-add|item-edit|item-delete|item-archive|item-create|field-create|field-delete)|label create|api -X (POST|PATCH|PUT|DELETE)|api graphql .*mutation)' "$1" || true; }
+
+echo "GH-07 failures inside \$(...) stop plan"
+cat >plan2.json <<'J'
+{"tasks":[{"title":"Plan task","stories":[{"title":"Plan story"}]}]}
+J
+before=$(st 'len(S["issues"])')
+r=$(MOCK_FAIL_ITEM_ADD=1 rc "$GHTRACK" plan plan2.json)
+check "plan exits non-zero when adding to the board fails" '[[ $r != 0 ]]'
+check "plan stops after the failed step (no story created)" '[[ $(st "len(S[\"issues\"])") == $((before+1)) ]]'
+
+echo "GH-11 cross-repo: sync edits the child in its own repo"
+T=$(num task create --title "Cross task"); "$GHTRACK" milestone create "v0.5" >/dev/null; "$GHTRACK" issue edit "$T" --milestone v0.5 >/dev/null
+L=$(num story create --title "Local namesake")
+py "add(S, 'x/y#$L', 'Foreign story', ['type:story'], parent=$T)"
+GHTRACK_QUIET=0 "$GHTRACK" sync >/dev/null 2>"$tmp/sync2.txt" || true
+pc "local issue with the same number untouched" 'S["issues"]["'"$L"'"]["milestone"] is None'
+check "milestone set on x/y#$L" 'grep -q "^gh issue edit $L -R x/y --milestone v0.5" "$MOCK_LOG"'
+py "S['issues']['x/y#$L']['milestone']=None"
+r=$(MOCK_FAIL_EDIT_FOREIGN=1 GHTRACK_QUIET=0 rc "$GHTRACK" sync)
+check "sync reports a failed item and exits non-zero" '[[ $r != 0 ]] && grep -q "1 failed" "$tmp/err.txt"'
+
+echo "GH-07 audit: lookups whose failure used to be skipped"
+ca=$(num story create --title "Close me"); pca=$(num pr create --issues "$ca" --head agent/x/ca)
+r=$(MOCK_FAIL_PR_GRAPHQL=1 rc "$GHTRACK" pr close "$pca")
+check "pr close fails when its linked issues can't be read" '[[ $r != 0 ]]'
+pcb=$(num pr create --issues "$ca" --head agent/x/cb)
+r=$(MOCK_FAIL_PR_GRAPHQL=1 rc "$GHTRACK" pr ready "$pcb")
+check "pr ready fails when its linked issues can't be read" '[[ $r != 0 ]]'
+r=$(MOCK_FAIL_GRAPHQL=1 rc "$GHTRACK" issue edit "$ca" --type task)
+check "issue edit --type fails when the current labels can't be read" '[[ $r != 0 ]]'
+pc "and changes no labels" '"type:task" not in S["issues"]["'"$ca"'"]["labels"]'
+cat >plan3.json <<'J'
+{"milestone":{"title":"v0.1"},"tasks":[]}
+J
+posts=$(grep -c "api -X POST repos/o/r/milestones" "$MOCK_LOG" || true)
+r=$(MOCK_FAIL_MILESTONE_LIST=1 rc "$GHTRACK" plan plan3.json)
+check "plan fails when milestones can't be listed" '[[ $r != 0 ]]'
+check "and does not create a duplicate milestone" '[[ $(grep -c "api -X POST repos/o/r/milestones" "$MOCK_LOG" || true) == "$posts" ]]'
+r=$(MOCK_FAIL_FIELD=F_AGENT rc "$GHTRACK" agent start "$ca")
+check "a failed Agent field update is reported, not swallowed" 'grep -q "could not set the Agent field" "$tmp/err.txt"'
+
+echo "GH-11 cross-repo: PR body qualifies a parent in another repo"
+F=$(st 'S["next"]'); py "add(S, 'x/y#$F', 'Foreign task', ['type:task'])"
+Z=$(num story create --title "Story under foreign task")
+py "S['issues']['$Z']['parent']='x/y#$F'; S['issues']['x/y#$F']['subs'].append($Z)"
+pz=$(num pr create --issues "$Z" --head agent/x/z)
+pc "body says Part of x/y#$F" '"Part of x/y#'"$F"'" in S["prs"]["'"$pz"'"]["body"] and "Part of #'"$F"'" not in S["prs"]["'"$pz"'"]["body"]'
+
+echo "GH-11 cross-repo: link keeps the link when the child's repo lacks the milestone"
+K=$(st 'S["next"]'); py "add(S, 'x/y#$K', 'Foreign child', ['type:story'])"
+r=$(MOCK_FAIL_EDIT_FOREIGN=1 rc "$GHTRACK" link --parent "$T" "x/y#$K")
+check "link succeeds" '[[ $r == 0 ]]'
+pc "child linked under the task" 'S["issues"]["x/y#'"$K"'"]["parent"] == '"$T"
+check "warns that the milestone was not set" 'grep -q "could not set milestone" "$tmp/err.txt"'
+
+echo "GH-11 same issue and milestone numbers in two repos"
+py "S['xmilestones']={'1':{'number':1,'title':'xy-one','state':'open'}}"
+"$GHTRACK" issue edit "x/y#$L" --milestone 1 >/dev/null 2>&1
+check "issue edit: milestone number resolved in the issue's repo" 'grep -q "^gh issue edit $L -R x/y --milestone xy-one" "$MOCK_LOG"'
+pc "local issue with the same number untouched" 'S["issues"]["'"$L"'"]["milestone"] is None'
+"$GHTRACK" milestone add 1 "x/y#$K" >/dev/null 2>&1
+check "milestone add: number resolved in the issue's repo" 'grep -q "^gh issue edit $K -R x/y --milestone xy-one" "$MOCK_LOG"'
+"$GHTRACK" tree "$Z" >"$tmp/treez.txt"
+check "tree names a parent in another repo with its repo" 'grep -q "parent:    x/y#$F " "$tmp/treez.txt"'
+"$GHTRACK" tree "$T" >"$tmp/treet.txt"
+check "tree names sub-issues in another repo with their repo" 'grep -q "x/y#$L Foreign story" "$tmp/treet.txt" && ! grep -qE "○ #$L Foreign" "$tmp/treet.txt"'
+"$GHTRACK" issue edit "x/y#$K" --type bug >/dev/null 2>&1
+check "type labels are created in the issue's own repo" 'grep -q "^gh label create type:bug -R x/y" "$MOCK_LOG"'
+
+echo "GH-16 changing type replaces the old type label"
+y=$(num story create --title "Actually a bug")
+"$GHTRACK" issue edit "$y" --type bug >/dev/null 2>&1
+pc "only type:bug remains" '[l for l in S["issues"]["'"$y"'"]["labels"] if l.startswith("type:")] == ["type:bug"]'
+r=$(rc "$GHTRACK" issue edit "$y" --type epic)
+check "unknown type rejected" '[[ $r != 0 ]]'
+
+before=$(mutations "$MOCK_LOG"); r=$(rc "$GHTRACK" issue edit 9999 --type bug)
+check "editing a missing issue fails before any write call" '[[ $r != 0 && $(mutations "$MOCK_LOG") == "$before" ]]'
+
+echo "GH-12 project remove/archive never add an item"
+u=$(st 'S["next"]'); py "add(S, '$u', 'Never tracked', [])"; S_next=$((u+1)); py "S['next']=$S_next"
+r=$(rc "$GHTRACK" project archive "$u")
+check "archive of an untracked issue succeeds" '[[ $r == 0 ]]'
+pc "and does not put it on the board" '"https://github.com/o/r/issues/'"$u"'" not in S["items"]'
+r=$(rc "$GHTRACK" project remove "$u")
+check "remove/archive of an untracked issue made no item-add call" '! grep -Eq "item-add .*--url https://github.com/o/r/issues/$u( |\$)" "$MOCK_LOG"'
+"$GHTRACK" project archive "$y" >/dev/null 2>&1
+pc "archive of a tracked issue still works" 'S["items"]["https://github.com/o/r/issues/'"$y"'"].get("archived") is True'
+
+echo "GH-18 sync fails when the PR list cannot be read"
+r=$(MOCK_FAIL_PR_LIST=1 rc "$GHTRACK" sync)
+check "exits non-zero" '[[ $r != 0 ]]'
+check "sync reads issues with pagination, not a capped list" 'grep -q "^gh api repos/o/r/issues?state=all.*--paginate" "$MOCK_LOG" && ! grep -q "^gh issue list -R o/r --state all --limit 1000" "$MOCK_LOG"'
+
+echo "GH-10 reopening a child reopens an auto-closed parent"
+"$GHTRACK" issue reopen 4 >/dev/null 2>&1
+pc "auto-closed task #1 reopened, In Progress" '(S["issues"]["1"]["state"], S["items"]["https://github.com/o/r/issues/1"]["F_STATUS"]) == ("OPEN","o_prog")'
+H=$(num task create --title "Human-closed task"); h=$(num story create --title "Child of human-closed" --parent "$H")
+"$GHTRACK" issue close "$H" >/dev/null 2>&1; "$GHTRACK" issue close "$h" >/dev/null 2>&1
+r=$(rc "$GHTRACK" issue reopen "$h")
+pc "deliberately closed parent stays closed" 'S["issues"]["'"$H"'"]["state"] == "CLOSED"'
+check "and the reopen warns about it" '[[ $r == 0 ]] && grep -q "#$H" "$tmp/err.txt"'
+GHTRACK_QUIET=0 "$GHTRACK" sync >/dev/null 2>"$tmp/sync3.txt" || true
+check "sync flags a closed task with open sub-issues" 'grep -q "task #$H is closed but has open sub-issues" "$tmp/sync3.txt"'
+
+echo "GH-15 PR close/reopen keep PR and issue board state consistent"
+py "[f['options'].append({'id':'o_review','name':'In Review'}) for f in S['fields'] if f['id']=='F_STATUS']"
+zz=$(num story create --title "Two PRs")
+pa=$(num pr create --issues "$zz" --head agent/x/a); pb=$(num pr create --issues "$zz" --head agent/x/b)
+"$GHTRACK" pr close "$pa" >/dev/null 2>&1
+pc "closed PR is Done on the board" 'S["items"]["https://github.com/o/r/pull/'"$pa"'"]["F_STATUS"] == "o_done"'
+pc "issue stays In Review while another PR is open" 'S["items"]["https://github.com/o/r/issues/'"$zz"'"]["F_STATUS"] == "o_review"'
+"$GHTRACK" pr close "$pb" >/dev/null 2>&1
+pc "issue back to In Progress once no PR is open" 'S["items"]["https://github.com/o/r/issues/'"$zz"'"]["F_STATUS"] == "o_prog"'
+"$GHTRACK" pr reopen "$pa" >/dev/null 2>&1
+pc "reopened PR and its issue are In Review" '(S["items"]["https://github.com/o/r/pull/'"$pa"'"]["F_STATUS"], S["items"]["https://github.com/o/r/issues/'"$zz"'"]["F_STATUS"]) == ("o_review","o_review")'
+
+echo "auto-close only completed tasks"
+B=$(num bug create --title "Bug with a sub-issue"); bs=$(num story create --title "Bug sub" --parent "$B")
+"$GHTRACK" issue close "$bs" >/dev/null 2>&1
+pc "non-task parent stays open" 'S["issues"]["'"$B"'"]["state"] == "OPEN"'
+P2=$(num task create --title "Task with own PR"); ps=$(num story create --title "Sub" --parent "$P2")
+"$GHTRACK" pr create --issues "$P2" --head agent/x/p2 >/dev/null 2>&1
+"$GHTRACK" issue close "$ps" >/dev/null 2>&1
+pc "task with an open PR stays open" 'S["issues"]["'"$P2"'"]["state"] == "OPEN"'
+N2=$(num task create --title "Abandoned task"); ns=$(num story create --title "Dropped" --parent "$N2")
+"$GHTRACK" issue close "$ns" --reason "not planned" >/dev/null 2>&1
+pc "task whose sub-issues were all not planned stays open" 'S["issues"]["'"$N2"'"]["state"] == "OPEN"'
+
+echo "handoff removes the current owner's label"
+ho=$(num story create --title "Handoff me")
+"$GHTRACK" agent start "$ho" >/dev/null 2>&1
+GHTRACK_AGENT=coordinator "$GHTRACK" agent handoff "$ho" agent-2 >/dev/null 2>&1
+pc "only agent:agent-2 remains" '[l for l in S["issues"]["'"$ho"'"]["labels"] if l.startswith("agent:")] == ["agent:agent-2"]'
+
+
+echo "sync --dry-run changes nothing"
+py "S['issues']['7']['milestone']=None"   # story #7 under task #6 (v0.3) needs a fix
+before=$(mutations "$MOCK_LOG")
+GHTRACK_QUIET=0 "$GHTRACK" sync --dry-run >/dev/null 2>"$tmp/dry.txt" || true
+check "dry run reports the pending fix" 'grep -q "o/r#7 has no milestone" "$tmp/dry.txt" && grep -q "(dry run)" "$tmp/dry.txt"'
+check "dry run made zero mutation calls" '[[ $(mutations "$MOCK_LOG") == "$before" ]]'
+"$GHTRACK" sync >/dev/null 2>&1 || true
+check "control: a real sync right after does make changes" '[[ $(mutations "$MOCK_LOG") -gt "$before" ]]'
+py "S['issues']['7']['milestone']=None"
+
+echo "sync pagination"
+typed=$(st 'len([i for k,i in S["issues"].items() if "#" not in k and any(l.startswith("type:") for l in i["labels"])])')
+MOCK_PAGE_SIZE=3 GHTRACK_QUIET=0 "$GHTRACK" sync --dry-run >/dev/null 2>"$tmp/pages.txt" || true
+check "reads every issue across pages ($typed)" 'grep -q "sync complete: $typed issues" "$tmp/pages.txt" && grep -qE "^# paginate: ([2-9]|[1-9][0-9]+) pages: repos/o/r/issues\?" "$MOCK_LOG"'
+before=$(mutations "$MOCK_LOG")
+r=$(MOCK_PAGE_SIZE=3 MOCK_FAIL_PAGE=2 GHTRACK_QUIET=0 rc "$GHTRACK" sync)
+check "a failure on a later page fails sync" '[[ $r != 0 ]] && ! grep -q "sync complete" "$tmp/err.txt"'
+check "and nothing was changed from the partial listing" '[[ $(mutations "$MOCK_LOG") == "$before" ]]'
+
+echo "GHTRACK_PAGE_SIZE sets the REST page size"
+GHTRACK_PAGE_SIZE=7 "$GHTRACK" sync --dry-run >/dev/null 2>&1 || true
+check "listing requests use per_page=7" 'grep -q "^gh api repos/o/r/issues?state=all&per_page=7 " "$MOCK_LOG"'
+r=$(GHTRACK_PAGE_SIZE=0 rc "$GHTRACK" sync --dry-run)
+check "out-of-range page size rejected" '[[ $r != 0 ]] && grep -q "GHTRACK_PAGE_SIZE" "$tmp/err.txt"'
+
+echo "auto-close provenance: a copied roll-up marker does not reopen a task a person closed"
+Q=$(num task create --title "Closed by a person"); qc=$(num story create --title "Its story" --parent "$Q")
+"$GHTRACK" issue close "$qc" >/dev/null 2>&1   # task Q rolls up (closed by ghtrack = tester)
+py "S['issues']['$Q']['closed_by']='alice'; S['comments'].setdefault('$Q',[]).append('<!-- ghtrack:agent=x event=rollup --> fake'); S.setdefault('comment_authors',{}).setdefault('$Q',{})[str(len(S['comments']['$Q'])-1)]='mallory'"
+r=$(rc "$GHTRACK" issue reopen "$qc")
+pc "task stays closed" 'S["issues"]["'"$Q"'"]["state"] == "CLOSED"'
+check "with a warning" 'grep -q "#$Q" "$tmp/err.txt"'
+
+echo "GH-17 project field-delete needs --yes"
+r=$(rc "$GHTRACK" project field-delete Agent)
+check "refused without --yes" '[[ $r != 0 ]]'
+pc "field still there" '"Agent" in [f["name"] for f in S["fields"]]'
+
 echo; echo "$pass passed, $fail failed"; [[ $fail == 0 ]]

@@ -46,9 +46,10 @@ The PR closes the stories, references the parent task, inherits the milestone, l
 - Merge only if the user allows it: `$GHT pr merge <pr>` → stories closed + *Done*, task auto-closes when its last story closes. Exit 3 means the merge is queued: re-run the same command after it merges.
 - Otherwise: `$GHT agent finish <story> "summary of what changed"` (status → *In Review*).
 - Work that needs no PR: `$GHT agent finish <story> --close "why"`.
-- Handing to another agent: `$GHT agent handoff <story> <other-agent> "context"`.
+- Handing to another agent: `$GHT agent handoff <story> <other-agent> "context"` (moves ownership from whoever holds it now).
 
 **6. Verify** — `$GHT tree <task>` shows stories, milestone, board status and PRs. Run `$GHT sync` if anything looks unlinked.
+If a ghtrack command exits non-zero, read its error and finish the step as described in the github-tracker skill's `references/failures.md` — do not re-run `plan` (it is not yet safe to retry).
 
 ## Hard rules
 - Never push code for work that has no issue; never open a PR without `--issues`.
