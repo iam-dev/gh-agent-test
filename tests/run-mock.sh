@@ -232,6 +232,8 @@ def local(S):
     n = S["next"]; S["next"] += 1; return str(n)
 PY
 py() { python3 -c "import json,sys;sys.path.insert(0,'$tmp');from inj import *;S=json.load(open('$MOCK_STATE'));$1;json.dump(S,open('$MOCK_STATE','w'))"; }
+# mutations <log> → number of gh calls that change GitHub state
+mutations() { grep -cE '^gh (issue (create|edit|close|reopen|comment|delete|develop)|pr (create|edit|merge|close|reopen|ready|comment)|project (create|edit|close|delete|link|unlink|item-add|item-edit|item-delete|item-archive|item-create|field-create|field-delete)|label create|api -X (POST|PATCH|PUT|DELETE)|api graphql .*mutation)' "$1" || true; }
 
 echo "GH-07 failures inside \$(...) stop plan"
 cat >plan2.json <<'J'
@@ -308,6 +310,9 @@ pc "only type:bug remains" '[l for l in S["issues"]["'"$y"'"]["labels"] if l.sta
 r=$(rc "$GHTRACK" issue edit "$y" --type epic)
 check "unknown type rejected" '[[ $r != 0 ]]'
 
+before=$(mutations "$MOCK_LOG"); r=$(rc "$GHTRACK" issue edit 9999 --type bug)
+check "editing a missing issue fails before any write call" '[[ $r != 0 && $(mutations "$MOCK_LOG") == "$before" ]]'
+
 echo "GH-12 project remove/archive never add an item"
 u=$(st 'S["next"]'); py "add(S, '$u', 'Never tracked', [])"; S_next=$((u+1)); py "S['next']=$S_next"
 r=$(rc "$GHTRACK" project archive "$u")
@@ -364,8 +369,6 @@ ho=$(num story create --title "Handoff me")
 GHTRACK_AGENT=coordinator "$GHTRACK" agent handoff "$ho" agent-2 >/dev/null 2>&1
 pc "only agent:agent-2 remains" '[l for l in S["issues"]["'"$ho"'"]["labels"] if l.startswith("agent:")] == ["agent:agent-2"]'
 
-# mutations <log> → number of gh calls that change GitHub state
-mutations() { grep -cE '^gh (issue (create|edit|close|reopen|comment|delete|develop)|pr (create|edit|merge|close|reopen|ready|comment)|project (create|edit|close|delete|link|unlink|item-add|item-edit|item-delete|item-archive|item-create|field-create|field-delete)|label create|api -X (POST|PATCH|PUT|DELETE)|api graphql .*mutation)' "$1" || true; }
 
 echo "sync --dry-run changes nothing"
 py "S['issues']['7']['milestone']=None"   # story #7 under task #6 (v0.3) needs a fix
@@ -385,6 +388,12 @@ before=$(mutations "$MOCK_LOG")
 r=$(MOCK_PAGE_SIZE=3 MOCK_FAIL_PAGE=2 GHTRACK_QUIET=0 rc "$GHTRACK" sync)
 check "a failure on a later page fails sync" '[[ $r != 0 ]] && ! grep -q "sync complete" "$tmp/err.txt"'
 check "and nothing was changed from the partial listing" '[[ $(mutations "$MOCK_LOG") == "$before" ]]'
+
+echo "GHTRACK_PAGE_SIZE sets the REST page size"
+GHTRACK_PAGE_SIZE=7 "$GHTRACK" sync --dry-run >/dev/null 2>&1 || true
+check "listing requests use per_page=7" 'grep -q "^gh api repos/o/r/issues?state=all&per_page=7 " "$MOCK_LOG"'
+r=$(GHTRACK_PAGE_SIZE=0 rc "$GHTRACK" sync --dry-run)
+check "out-of-range page size rejected" '[[ $r != 0 ]] && grep -q "GHTRACK_PAGE_SIZE" "$tmp/err.txt"'
 
 echo "auto-close provenance: a copied roll-up marker does not reopen a task a person closed"
 Q=$(num task create --title "Closed by a person"); qc=$(num story create --title "Its story" --parent "$Q")

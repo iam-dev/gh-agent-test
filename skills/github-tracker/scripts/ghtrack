@@ -67,6 +67,8 @@ load_config() {
   ST_DONE=${GHTRACK_STATUS_DONE:-Done}
   AUTOCLOSE_PARENT=${GHTRACK_AUTOCLOSE_PARENT:-1}
   INHERIT_MILESTONE=${GHTRACK_INHERIT_MILESTONE:-1}
+  PAGE=${GHTRACK_PAGE_SIZE:-100}   # items per REST page for --paginate listings (1-100; small values are for tests)
+  [[ $PAGE =~ ^[0-9]+$ && $PAGE -ge 1 && $PAGE -le 100 ]] || die "GHTRACK_PAGE_SIZE must be 1-100"
 }
 require_repo() { [[ -n $REPO ]] || die "no repository: set GHTRACK_REPO=owner/name, add it to .ghtrack, or run inside a clone"; }
 OWNER() { echo "${REPO%%/*}"; }
@@ -268,13 +270,14 @@ cmd_issue_edit() {
     --milestone|-m) args+=(--milestone "$(milestone_title "$2" "$target")"); shift 2;; --remove-milestone) args+=(--remove-milestone); shift;;
     --add-assignee) args+=(--add-assignee "$2"); shift 2;; --remove-assignee) args+=(--remove-assignee "$2"); shift 2;;
     --type) type=$2; [[ $type =~ ^(task|story|bug)$ ]] || die "--type must be task, story or bug"
-            ensure_type_labels "$target"; args+=(--add-label "type:$2"); shift 2;;
+            args+=(--add-label "type:$2"); shift 2;;
     --status|-s) status=$2; shift 2;; --agent) agent=$2; shift 2;;
     *) die "issue edit: unknown option $1";;
   esac; done
   if [[ -n $type ]]; then  # an issue has exactly one type: drop the old type label(s)
     local old olds; olds=$(issue_graph "$ref" | jq -r --arg t "type:$type" '.labels.nodes[].name|select(startswith("type:") and .!=$t)')
     for old in $olds; do args+=(--remove-label "$old"); done
+    ensure_type_labels "$target"   # only after the issue was found: a failed edit writes nothing
   fi
   parse_ref "$ref"
   if [[ ${#args[@]} -gt 0 ]]; then gh issue edit "$RN" -R "$RR" "${args[@]}" >/dev/null; fi
@@ -448,7 +451,7 @@ cmd_tree() {
 }
 
 # ────────────────────────── milestones ───────────────────────────
-milestones_json() { gh api "repos/$REPO/milestones?state=all&per_page=100" --paginate --jq '.[]'; }
+milestones_json() { gh api "repos/$REPO/milestones?state=all&per_page=$PAGE" --paginate --jq '.[]'; }
 milestone_number() { # title or number → number
   local m=$1; m=${m#\#}
   if [[ $m =~ ^[0-9]+$ ]] && gh api "repos/$REPO/milestones/$m" >/dev/null 2>&1; then echo "$m"; return; fi
@@ -474,7 +477,7 @@ cmd_milestone() {
       a=(-X POST "repos/$REPO/milestones" -f "title=$title"); [[ -n $desc ]] && a+=(-f "description=$desc"); [[ -n $due ]] && a+=(-f "due_on=${due}T23:59:59Z")
       gh api "${a[@]}" --jq '"milestone #\(.number) \(.title) \(.html_url)"' ;;
     list|ls)
-      gh api "repos/$REPO/milestones?state=${1:-all}&per_page=100" --paginate \
+      gh api "repos/$REPO/milestones?state=${1:-all}&per_page=$PAGE" --paginate \
         --jq '.[]|"#\(.number)\t\(.state)\t\(.closed_issues)/\(.open_issues+.closed_issues) done\tdue \(.due_on // "-" | .[0:10])\t\(.title)"' ;;
     view|show)
       [[ $# -ge 1 ]] || die "milestone view <title|number>"
@@ -872,7 +875,7 @@ cmd_sync() {
   ensure_proj; local fixed=0 failed=0 seen=0 seen_prs=0
   # REST with --paginate reads every issue (no fixed cap); that endpoint also returns PRs, so drop them.
   # Read into a variable first: a failed listing must stop sync, which `done < <(...)` would not do (GH-18).
-  local issues; issues=$(gh api "repos/$REPO/issues?state=all&per_page=100" --paginate \
+  local issues; issues=$(gh api "repos/$REPO/issues?state=all&per_page=$PAGE" --paginate \
     --jq '.[]|select(.pull_request|not)|select(any(.labels[].name; startswith("type:")))|{number, state:(.state|ascii_upcase), url:.html_url, labels:[.labels[].name]}|tojson')
   local row
   while read -r row; do
@@ -910,7 +913,7 @@ cmd_sync() {
       local g2; g2=$(issue_graph "$n"); [[ $(jq -r '.parent // empty' <<<"$g2") == "" ]] && warn "story #$n has no parent task (ghtrack link --parent <task> $n)"
     fi
   done <<<"$issues"
-  local prs pn; prs=$(gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate --jq '.[].number')
+  local prs pn; prs=$(gh api "repos/$REPO/pulls?state=open&per_page=$PAGE" --paginate --jq '.[].number')
   for pn in $prs; do
     seen_prs=$((seen_prs+1))
     local g; g=$(pr_graph "$pn")
@@ -1001,7 +1004,7 @@ Repair    ghtrack sync [--dry-run]
 
 Config (.ghtrack file or env): GHTRACK_REPO, GHTRACK_PROJECT_OWNER, GHTRACK_PROJECT_NUMBER, GHTRACK_AGENT,
   GHTRACK_ASSIGNEE, GHTRACK_BASE, GHTRACK_STATUS_{TODO,IN_PROGRESS,IN_REVIEW,BLOCKED,DONE},
-  GHTRACK_AUTOCLOSE_PARENT=1, GHTRACK_INHERIT_MILESTONE=1
+  GHTRACK_AUTOCLOSE_PARENT=1, GHTRACK_INHERIT_MILESTONE=1, GHTRACK_PAGE_SIZE=100
 EOF
 }
 

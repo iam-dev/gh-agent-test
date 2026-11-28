@@ -204,7 +204,7 @@ def main():
         save(); return
     if a[:2] == ["pr", "list"]:
         emit([{"number": p["number"]} for p in S["prs"].values() if p["state"] == "OPEN"]); return
-    if a[:2] == ["project", "view"]: emit({"id": "PVT_1", "number": 2}); return
+    if a[:2] == ["project", "view"]: emit({"id": "PVT_1", "number": 2, "title": os.environ.get("MOCK_BOARD_TITLE", "Test board")}); return
     if a[:2] == ["project", "link"]: return
     if a[:2] == ["project", "field-create"]:
         name = opt("--name"); t = opt("--data-type")
@@ -304,6 +304,16 @@ def main():
             if not ms: sys.exit(1)
             if method == "PATCH": ms.update(fs); save()
             emit(ms); return
+        if os.environ.get("MOCK_GUARDS"):  # tests/run-live-guards.sh: impersonate disposable repos
+            m = re.match(r"repos/([^/]+/[^/]+)/contents/", path)
+            if m:
+                if m.group(1) in os.environ.get("MOCK_HAS_SOURCE", "").split(","):
+                    print("HTTP/2.0 200 OK\r\n\r\n{}"); return
+                print("HTTP/2.0 404 Not Found\r\n\r\n{}"); sys.exit(1)
+            m = re.match(r"repos/([^/]+/[^/]+)$", path)
+            if m:
+                topics = ["ghtrack-disposable"] if m.group(1) in os.environ.get("MOCK_DISPOSABLE", "").split(",") else []
+                emit({"has_wiki": True, "archived": False, "topics": topics}); return
         if re.match(r"repos/[^/]+/[^/]+$", path): emit({"has_wiki": True}); return
     print("mock gh: unhandled: " + " ".join(a), file=sys.stderr); sys.exit(2)
 
