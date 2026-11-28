@@ -87,6 +87,11 @@ parse_ref() {
   [[ $RN =~ ^[0-9]+$ ]] || die "invalid issue/PR reference: '$r'"
 }
 issue_url() { parse_ref "$1"; echo "https://github.com/$RR/issues/$RN"; }
+# short_ref URL|ref → "#12" for this repo, "owner/repo#12" for any other (so same numbers stay unambiguous)
+short_ref() { parse_ref "$1"; if [[ $RR == "$REPO" ]]; then echo "#$RN"; else echo "$RR#$RN"; fi; }
+# the same for jq: `.url|ref` with --arg repo "$REPO"
+JQ_REF='def ref: (capture("^https://github.com/(?<r>[^/]+/[^/]+)/(issues|pull)/(?<n>[0-9]+)")) as $c
+  | if $c.r == $repo then "#\($c.n)" else "\($c.r)#\($c.n)" end;'
 issue_dbid() { parse_ref "$1"; gh api "repos/$RR/issues/$RN" --jq .id; }
 
 # ──────────────────────────── labels ─────────────────────────────
@@ -252,15 +257,16 @@ cmd_issue_create() {
 }
 
 cmd_issue_edit() {
-  local ref=$1; shift; local args=() status="" type="" agent=""
+  local ref=$1; shift; local args=() status="" type="" agent="" target
+  parse_ref "$ref"; target=$RR
   while [[ $# -gt 0 ]]; do case $1 in
     --title) args+=(--title "$2"); shift 2;;  --body|-b) args+=(--body "$2"); shift 2;;
     --body-file|-F) args+=(--body-file "$2"); shift 2;;
     --add-label) args+=(--add-label "$2"); shift 2;; --remove-label) args+=(--remove-label "$2"); shift 2;;
-    --milestone|-m) args+=(--milestone "$(milestone_title "$2")"); shift 2;; --remove-milestone) args+=(--remove-milestone); shift;;
+    --milestone|-m) args+=(--milestone "$(milestone_title "$2" "$target")"); shift 2;; --remove-milestone) args+=(--remove-milestone); shift;;
     --add-assignee) args+=(--add-assignee "$2"); shift 2;; --remove-assignee) args+=(--remove-assignee "$2"); shift 2;;
     --type) type=$2; [[ $type =~ ^(task|story|bug)$ ]] || die "--type must be task, story or bug"
-            ensure_type_labels; args+=(--add-label "type:$2"); shift 2;;
+            ensure_type_labels "$target"; args+=(--add-label "type:$2"); shift 2;;
     --status|-s) status=$2; shift 2;; --agent) agent=$2; shift 2;;
     *) die "issue edit: unknown option $1";;
   esac; done
@@ -421,17 +427,17 @@ cmd_tree() {
   require_repo; local ref=$1 json=${2:-}; local g; g=$(issue_graph "$ref")
   [[ $g != null ]] || die "issue $ref not found"
   if [[ $json == --json ]]; then echo "$g"; return; fi
-  jq -r '
+  jq -r --arg repo "$REPO" "$JQ_REF"'
     def st: if .state=="OPEN" then "○" else "●" end;
-    "\(st) #\(.number) [\([.labels.nodes[].name|select(startswith("type:"))|sub("type:";"")]|join(",") )] \(.title)",
+    "\(st) \(.url|ref) [\([.labels.nodes[].name|select(startswith("type:"))|sub("type:";"")]|join(",") )] \(.title)",
     "   milestone: \(.milestone.title // "-")   assignees: \([.assignees.nodes[].login]|join(",")|if .=="" then "-" else . end)",
     "   agents:    \([.labels.nodes[].name|select(startswith("agent:"))|sub("agent:";"")]|join(",")|if .=="" then "-" else . end)",
     "   board:     \([.projectItems.nodes[]|"\(.project.title) → \(.status.name // "no status")"]|join("; ")|if .=="" then "not on a project" else . end)",
-    (if .parent then "   parent:    #\(.parent.number) \(.parent.title) (\(.parent.state))" else empty end),
+    (if .parent then "   parent:    \(.parent.url|ref) \(.parent.title) (\(.parent.state))" else empty end),
     (if .subIssuesSummary.total>0 then "   sub-issues: \(.subIssuesSummary.completed)/\(.subIssuesSummary.total) done (\(.subIssuesSummary.percentCompleted)%)" else empty end),
-    (.subIssues.nodes[]|"     \(st) #\(.number) \(.title)  [milestone: \(.milestone.title // "-")]"),
+    (.subIssues.nodes[]|"     \(st) \(.url|ref) \(.title)  [milestone: \(.milestone.title // "-")]"),
     (if (.closedByPullRequestsReferences.nodes|length)>0 then "   pull requests:" else empty end),
-    (.closedByPullRequestsReferences.nodes[]|"     #\(.number) \(.state)\(if .isDraft then " (draft)" else "" end) \(.title)")
+    (.closedByPullRequestsReferences.nodes[]|"     \(.url|ref) \(.state)\(if .isDraft then " (draft)" else "" end) \(.title)")
   ' <<<"$g"
 }
 
@@ -443,10 +449,11 @@ milestone_number() { # title or number → number
   local n; n=$(milestones_json | jq -r --arg t "$1" 'select(.title==$t)|.number' | head -1)
   [[ -n $n ]] || die "milestone '$1' not found"; echo "$n"
 }
-milestone_title() { # title or number → title (gh issue --milestone wants a title)
-  local m=$1
+milestone_title() { # title or number [repo] → title (gh issue --milestone wants a title)
+  # Milestone numbers are per repository: resolve a number in the repo of the issue it is for.
+  local m=$1 repo=${2:-$REPO}
   if [[ $m =~ ^#?[0-9]+$ ]]; then
-    local t; t=$(gh api "repos/$REPO/milestones/${m#\#}" --jq .title 2>/dev/null || true)
+    local t; t=$(gh api "repos/$repo/milestones/${m#\#}" --jq .title 2>/dev/null || true)
     [[ -n $t ]] && { echo "$t"; return; }
   fi
   echo "$m"
@@ -485,8 +492,9 @@ cmd_milestone() {
       gh api -X DELETE "repos/$REPO/milestones/$n" >/dev/null; log "deleted milestone #$n" ;;
     add|assign)
       [[ $# -ge 2 ]] || die "milestone add <title|number> <issue>..."
-      local t; t=$(milestone_title "$1"); shift
-      local i; for i in "$@"; do parse_ref "$i"; gh issue edit "$RN" -R "$RR" --milestone "$t" >/dev/null; log "#$RN → milestone '$t'"; done ;;
+      local m=$1 t i r n; shift
+      for i in "$@"; do parse_ref "$i"; r=$RR n=$RN; t=$(milestone_title "$m" "$r")
+        gh issue edit "$n" -R "$r" --milestone "$t" >/dev/null; log "$(short_ref "$r#$n") → milestone '$t'"; done ;;
     remove)
       local i; shift; for i in "$@"; do parse_ref "$i"; gh issue edit "$RN" -R "$RR" --remove-milestone >/dev/null; log "#$RN milestone removed"; done ;;
     *) die "milestone: unknown subcommand '$sub' (create|list|view|edit|close|reopen|delete|add|remove)";;
@@ -651,7 +659,7 @@ cmd_pr() {
   require_repo; local sub=${1:-}; shift || true
   case $sub in
     create|new) cmd_pr_create "$@";;
-    view|show)  parse_ref "$1"; gh pr view "$RN" -R "$RR"; echo; echo "closes:"; pr_graph "$1" | jq -r '.closingIssuesReferences.nodes[]|"  #\(.number) \(.state)"';;
+    view|show)  parse_ref "$1"; gh pr view "$RN" -R "$RR"; echo; echo "closes:"; pr_graph "$1" | jq -r --arg repo "$REPO" "$JQ_REF"'.closingIssuesReferences.nodes[]|"  \(.url|ref) \(.state)"';;
     list|ls)    gh pr list -R "$REPO" "$@";;
     edit)       parse_ref "$1"; shift; gh pr edit "$RN" -R "$RR" "$@" >/dev/null; log "updated PR #$RN";;
     ready)      parse_ref "$1"; gh pr ready "$RN" -R "$RR" >/dev/null; track "https://github.com/$RR/pull/$RN" "$ST_REVIEW" >/dev/null
@@ -769,7 +777,7 @@ cmd_agent() {
       gh issue comment "$n" -R "$r" --body "$(marker start) 🤖 Agent \`$AGENT\` started work${bname:+ on branch \`$bname\`}.${note:+ $note}" >/dev/null
       # move parent task along
       local p; p=$(jq -r '.parent.url // empty' <<<"$g")
-      if [[ -n $p ]]; then track "$p" "$ST_PROGRESS" "" "$AGENT" >/dev/null; log "parent $(jq -r '.parent.number' <<<"$g") → $ST_PROGRESS"; fi
+      if [[ -n $p ]]; then track "$p" "$ST_PROGRESS" "" "$AGENT" >/dev/null; log "parent $(short_ref "$p") → $ST_PROGRESS"; fi
       log "agent $AGENT is working on $r#$n"; [[ -n $bname ]] && echo "$bname"
       case $bfail in
         create)   die "branch creation failed for $r#$n; create it manually or re-run 'ghtrack agent start $ref --branch'" ;;

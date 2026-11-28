@@ -267,6 +267,20 @@ check "link succeeds" '[[ $r == 0 ]]'
 pc "child linked under the task" 'S["issues"]["x/y#'"$K"'"]["parent"] == '"$T"
 check "warns that the milestone was not set" 'grep -q "could not set milestone" "$tmp/err.txt"'
 
+echo "GH-11 same issue and milestone numbers in two repos"
+py "S['xmilestones']={'1':{'number':1,'title':'xy-one','state':'open'}}"
+"$GHTRACK" issue edit "x/y#$L" --milestone 1 >/dev/null 2>&1
+check "issue edit: milestone number resolved in the issue's repo" 'grep -q "^gh issue edit $L -R x/y --milestone xy-one" "$MOCK_LOG"'
+pc "local issue with the same number untouched" 'S["issues"]["'"$L"'"]["milestone"] is None'
+"$GHTRACK" milestone add 1 "x/y#$K" >/dev/null 2>&1
+check "milestone add: number resolved in the issue's repo" 'grep -q "^gh issue edit $K -R x/y --milestone xy-one" "$MOCK_LOG"'
+"$GHTRACK" tree "$Z" >"$tmp/treez.txt"
+check "tree names a parent in another repo with its repo" 'grep -q "parent:    x/y#$F " "$tmp/treez.txt"'
+"$GHTRACK" tree "$T" >"$tmp/treet.txt"
+check "tree names sub-issues in another repo with their repo" 'grep -q "x/y#$L Foreign story" "$tmp/treet.txt" && ! grep -qE "○ #$L Foreign" "$tmp/treet.txt"'
+"$GHTRACK" issue edit "x/y#$K" --type bug >/dev/null 2>&1
+check "type labels are created in the issue's own repo" 'grep -q "^gh label create type:bug -R x/y" "$MOCK_LOG"'
+
 echo "GH-16 changing type replaces the old type label"
 y=$(num story create --title "Actually a bug")
 "$GHTRACK" issue edit "$y" --type bug >/dev/null 2>&1
