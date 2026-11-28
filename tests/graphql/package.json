@@ -1,0 +1,9 @@
+{
+  "name": "ghtrack-graphql-check",
+  "private": true,
+  "description": "Validates ghtrack's GraphQL queries against GitHub's public schema (CI only).",
+  "dependencies": {
+    "@octokit/graphql-schema": "15.26.1",
+    "graphql": "17.1.0"
+  }
+}
