@@ -34,7 +34,8 @@ GitHub limits: one parent per issue, 100 sub-issues per parent, 8 nesting levels
 
 **Automatic task closing.** When a sub-issue closes, its parent is closed only if the parent is a `type:task`, all
 its sub-issues are closed, they were not *all* closed as "not planned", and no PR that closes the task itself is still
-open. Otherwise the reason it stays open is logged. Reopening a sub-issue reopens a task that ghtrack closed this way;
-a task closed by a person is left closed, with a warning. `GHTRACK_AUTOCLOSE_PARENT=0` turns automatic closing off;
+open. Otherwise the reason it stays open is logged. Reopening a sub-issue reopens a task that ghtrack closed this way
+(its latest ghtrack comment is the roll-up, written by the same account that closed it); a task closed by anyone else
+is left closed, with a warning. If people and ghtrack share one GitHub account, ghtrack cannot tell them apart. `GHTRACK_AUTOCLOSE_PARENT=0` turns automatic closing off;
 `GHTRACK_INHERIT_MILESTONE=0` stops milestone inheritance. Milestones belong to one repository: a sub-issue in another
 repo only inherits one that exists there (otherwise a warning, and the link is still made).

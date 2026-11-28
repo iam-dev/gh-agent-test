@@ -303,9 +303,13 @@ cmd_issue_reopen() {
   local pu; pu=$(issue_graph "$ref" | jq -r '.parent.url // empty')
   [[ -n $pu ]] || return 0
   [[ $(issue_graph "$pu" | jq -r .state) == CLOSED ]] || return 0
-  parse_ref "$pu"; local pr=$RR pn=$RN last
-  last=$(gh api "repos/$pr/issues/$pn/comments" --paginate --jq '.[].body|capture("<!-- ghtrack:agent=[^ ]+ event=(?<e>[^ ]+) -->")|.e' | tail -1)
-  if [[ $last == rollup ]]; then
+  parse_ref "$pu"; local pr=$RR pn=$RN last closer
+  # Anyone can paste a marker into a comment, so only trust a roll-up marker written by the account that
+  # actually closed the parent (and only if it is the latest ghtrack event there).
+  last=$(gh api "repos/$pr/issues/$pn/comments" --paginate \
+    --jq '.[]|select(.body|test("<!-- ghtrack:agent=[^ ]+ event="))|"\(.user.login) \(.body|capture("event=(?<e>[^ ]+) -->").e)"' | tail -1)
+  closer=$(gh api "repos/$pr/issues/$pn" --jq '.closed_by.login // ""')
+  if [[ -n $closer && $last == "$closer rollup" ]]; then
     gh issue reopen "$pn" -R "$pr" >/dev/null; track "$pu" "$ST_PROGRESS" >/dev/null
     gh issue comment "$pn" -R "$pr" --body "$(marker reopen) ↩️ Sub-issue $r#$n was reopened — reopening this task, which ghtrack had closed automatically." >/dev/null
     log "reopened parent $pr#$pn (it had been auto-closed)"

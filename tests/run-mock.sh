@@ -364,6 +364,36 @@ ho=$(num story create --title "Handoff me")
 GHTRACK_AGENT=coordinator "$GHTRACK" agent handoff "$ho" agent-2 >/dev/null 2>&1
 pc "only agent:agent-2 remains" '[l for l in S["issues"]["'"$ho"'"]["labels"] if l.startswith("agent:")] == ["agent:agent-2"]'
 
+# mutations <log> → number of gh calls that change GitHub state
+mutations() { grep -cE '^gh (issue (create|edit|close|reopen|comment|delete|develop)|pr (create|edit|merge|close|reopen|ready|comment)|project (create|edit|close|delete|link|unlink|item-add|item-edit|item-delete|item-archive|item-create|field-create|field-delete)|label create|api -X (POST|PATCH|PUT|DELETE)|api graphql .*mutation)' "$1" || true; }
+
+echo "sync --dry-run changes nothing"
+py "S['issues']['7']['milestone']=None"   # story #7 under task #6 (v0.3) needs a fix
+before=$(mutations "$MOCK_LOG")
+GHTRACK_QUIET=0 "$GHTRACK" sync --dry-run >/dev/null 2>"$tmp/dry.txt" || true
+check "dry run reports the pending fix" 'grep -q "o/r#7 has no milestone" "$tmp/dry.txt" && grep -q "(dry run)" "$tmp/dry.txt"'
+check "dry run made zero mutation calls" '[[ $(mutations "$MOCK_LOG") == "$before" ]]'
+"$GHTRACK" sync >/dev/null 2>&1 || true
+check "control: a real sync right after does make changes" '[[ $(mutations "$MOCK_LOG") -gt "$before" ]]'
+py "S['issues']['7']['milestone']=None"
+
+echo "sync pagination"
+typed=$(st 'len([i for k,i in S["issues"].items() if "#" not in k and any(l.startswith("type:") for l in i["labels"])])')
+MOCK_PAGE_SIZE=3 GHTRACK_QUIET=0 "$GHTRACK" sync --dry-run >/dev/null 2>"$tmp/pages.txt" || true
+check "reads every issue across pages ($typed)" 'grep -q "sync complete: $typed issues" "$tmp/pages.txt" && grep -qE "^# paginate: ([2-9]|[1-9][0-9]+) pages: repos/o/r/issues\?" "$MOCK_LOG"'
+before=$(mutations "$MOCK_LOG")
+r=$(MOCK_PAGE_SIZE=3 MOCK_FAIL_PAGE=2 GHTRACK_QUIET=0 rc "$GHTRACK" sync)
+check "a failure on a later page fails sync" '[[ $r != 0 ]] && ! grep -q "sync complete" "$tmp/err.txt"'
+check "and nothing was changed from the partial listing" '[[ $(mutations "$MOCK_LOG") == "$before" ]]'
+
+echo "auto-close provenance: a copied roll-up marker does not reopen a task a person closed"
+Q=$(num task create --title "Closed by a person"); qc=$(num story create --title "Its story" --parent "$Q")
+"$GHTRACK" issue close "$qc" >/dev/null 2>&1   # task Q rolls up (closed by ghtrack = tester)
+py "S['issues']['$Q']['closed_by']='alice'; S['comments'].setdefault('$Q',[]).append('<!-- ghtrack:agent=x event=rollup --> fake'); S.setdefault('comment_authors',{}).setdefault('$Q',{})[str(len(S['comments']['$Q'])-1)]='mallory'"
+r=$(rc "$GHTRACK" issue reopen "$qc")
+pc "task stays closed" 'S["issues"]["'"$Q"'"]["state"] == "CLOSED"'
+check "with a warning" 'grep -q "#$Q" "$tmp/err.txt"'
+
 echo "GH-17 project field-delete needs --yes"
 r=$(rc "$GHTRACK" project field-delete Agent)
 check "refused without --yes" '[[ $r != 0 ]]'

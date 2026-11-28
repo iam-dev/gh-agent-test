@@ -15,6 +15,8 @@ jobs:
         run: shellcheck -S warning skills/github-tracker/scripts/ghtrack
       - name: Offline suite (mock gh, no network)
         run: bash tests/run-mock.sh
+      - name: Offline suite again, with 2 items per API page (every --paginate call spans pages)
+        run: MOCK_PAGE_SIZE=2 bash tests/run-mock.sh
   graphql-schema:
     runs-on: ubuntu-latest
     steps:
