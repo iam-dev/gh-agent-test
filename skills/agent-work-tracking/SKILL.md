@@ -29,7 +29,7 @@ export GHTRACK_AGENT=<your agent name>      # e.g. agent-backend-1; stays the sa
 - For several stories at once use `$GHT plan plan.json`.
 - Bug → `$GHT bug create --title "…" --parent <task>` when it belongs to a task.
 
-**2. Claim** — `$GHT agent start <story> --branch`
+**2. Claim** — `$GHT agent start <story> --branch` (exits non-zero if the branch could not be created or checked out; the claim is still recorded, and the error says which step failed and what to run next)
 Adds `agent:<name>`, sets Status *In Progress* + Agent field, moves the parent task to *In Progress*, creates and checks out
 the branch `agent/<name>/<n>-<slug>` linked in the issue's Development panel. Commit on that branch.
 
@@ -43,7 +43,7 @@ the branch `agent/<name>/<n>-<slug>` linked in the issue's Development panel. Co
 The PR closes the stories, references the parent task, inherits the milestone, lands on the board and moves the stories to *In Review*.
 
 **5. Finish**
-- Merge only if the user allows it: `$GHT pr merge <pr>` → stories closed + *Done*, task auto-closes when its last story closes.
+- Merge only if the user allows it: `$GHT pr merge <pr>` → stories closed + *Done*, task auto-closes when its last story closes. Exit 3 means the merge is queued: re-run the same command after it merges.
 - Otherwise: `$GHT agent finish <story> "summary of what changed"` (status → *In Review*).
 - Work that needs no PR: `$GHT agent finish <story> --close "why"`.
 - Handing to another agent: `$GHT agent handoff <story> <other-agent> "context"`.

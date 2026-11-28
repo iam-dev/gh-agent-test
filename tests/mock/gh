@@ -118,7 +118,17 @@ def main():
         if opt("--comment"): S["comments"].setdefault(a[2], []).append(opt("--comment"))
         save(); return
     if a[:2] == ["issue", "reopen"]: S["issues"][a[2]]["state"] = "OPEN"; save(); return
-    if a[:2] == ["issue", "develop"]: return
+    if a[:2] == ["issue", "develop"]:
+        br = S.setdefault("branches", {}).setdefault(a[2], [])
+        if flag("--list"):
+            for b in br: print(f"{b}\thttps://github.com/{REPO}/tree/{b}")
+            return
+        if os.environ.get("MOCK_FAIL_DEVELOP"):
+            print("gh: could not create linked branch (HTTP 422)", file=sys.stderr); sys.exit(1)
+        br.append(opt("--name")); save()
+        if os.environ.get("MOCK_FAIL_CHECKOUT") and flag("--checkout"):
+            print("error: local checkout failed", file=sys.stderr); sys.exit(1)
+        return
     if a[:2] == ["issue", "list"]:
         res = []
         for i in S["issues"].values():
@@ -138,7 +148,13 @@ def main():
                             "milestone": opt("--milestone"), "body": body}
         save(); print(purl(n)); return
     if a[:2] == ["pr", "merge"]:
-        pr = S["prs"][a[2]]; pr["state"] = "MERGED"
+        pr = S["prs"][a[2]]
+        if pr["state"] == "MERGED":
+            print(f"X Pull request #{a[2]} was already merged", file=sys.stderr); sys.exit(1)
+        if pr["state"] == "CLOSED":
+            print(f"X Pull request #{a[2]} is closed", file=sys.stderr); sys.exit(1)
+        if os.environ.get("MOCK_MERGE_QUEUE"): return  # queued: gh exits 0, PR stays OPEN
+        pr["state"] = "MERGED"
         for c in pr["closes"]: S["issues"][str(c)]["state"] = "CLOSED"
         save(); return
     if a[:2] == ["pr", "edit"]:
@@ -170,7 +186,11 @@ def main():
             path = a[i]; break
         method = opt("-X", "GET")
         fs = fields()
-        if path == "user": emit({"login": "tester"}); return
+        if path == "user":
+            if flag("-i"):
+                print("HTTP/2.0 200 OK\r\nX-Oauth-Scopes: " + os.environ.get("MOCK_SCOPES", "repo, project") + "\r\n\r\n" + json.dumps({"login": "tester"}))
+                return
+            emit({"login": "tester"}); return
         if path == "graphql":
             q = fs["query"]
             if "pullRequest(number" in q:
@@ -180,6 +200,8 @@ def main():
                       "closingIssuesReferences": {"nodes": [{"number": c, "url": iurl(c), "state": S["issues"][str(c)]["state"],
                           "milestone": issue_graph(c)["milestone"]} for c in p["closes"]]}}}}}); return
             if "issue(number" in q:
+                if os.environ.get("MOCK_FAIL_GRAPHQL"):
+                    print("gh: HTTP 502", file=sys.stderr); sys.exit(1)
                 emit({"data": {"repository": {"issue": issue_graph(int(fs["n"]))}}}); return
             if "fields(first" in q:
                 emit({"data": {"node": {"fields": {"nodes": S["fields"]}}}}); return
@@ -188,6 +210,8 @@ def main():
             parent = int(m.group(1)); child = int(fs["sub_issue_id"]) - 1000
             c = S["issues"][str(child)]
             if method == "POST":
+                if os.environ.get("MOCK_STDERR_LOG"):
+                    with open(os.environ["MOCK_STDERR_LOG"], "a") as f: f.write(os.readlink("/proc/self/fd/2") + "\n")
                 if c["parent"] and fs.get("replace_parent") != "true":
                     print("gh: Sub issue may only have one parent (HTTP 422) already", file=sys.stderr); sys.exit(1)
                 if c["parent"]: S["issues"][str(c["parent"])]["subs"].remove(child)
